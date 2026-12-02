@@ -29,7 +29,7 @@ Short owner checks have run on two public images (the `ding` image `0adff001` an
 
 ### Planned / in progress
 
-- [ ] [#12 29:59 recording-limit removal](https://github.com/WhiteAvocad0/canon-r5-mod/issues/12): a private build showed that the limit getter controls the auto-stop; a 59:59 test is pending.
+- [ ] [#12 29:59 recording-limit removal](https://github.com/WhiteAvocad0/canon-r5-mod/issues/12): private builds now record past 30 minutes and split seamlessly into new files on exFAT; a long-take test of the real split is pending before a public port.
 - [ ] [#15 Screen recording](https://github.com/WhiteAvocad0/canon-r5-mod/issues/15): full-frame-rate recording isn't feasible on camera, but the R5's HDMI output to an external recorder is a practical route. (The one-press screenshot is above.)
 - [ ] [#13 Live Photos](https://github.com/WhiteAvocad0/canon-r5-mod/issues/13): a host-side packager works on the Mac; the iPhone check is pending. Not in this repository.
 - [ ] [#16 R5 Mod Assistant](https://github.com/WhiteAvocad0/canon-r5-mod/issues/16): a desktop *prototype* for building, preparing a camera-formatted card's boot markers (macOS; exFAT verified on the owner's Mac and camera, FAT32 untested) and copying without a terminal; see [docs/gui.md](docs/gui.md).
