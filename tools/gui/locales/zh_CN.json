@@ -829,5 +829,17 @@
   "File: {autoexec}\nSHA-256: {sha256} ({match})\n{memory}\nWhat’s in this build: {contents}": "文件：{autoexec}\nSHA-256：{sha256}（{match}）\n{memory}\n此构建包含的内容：{contents}",
   "Put the mod on {root}?\n\nYour photos and videos stay on the card. If it already has the mod, the old copy is saved to {backups} first.": "要把模组放到 {root} 上吗？\n\n照片和视频会保留在卡上。如果卡上已有模组，会先将旧版本保存到 {backups}。",
   "The compiler was refused: {reason}": "编译器未通过检查：{reason}",
-  "Checking the compiler...": "正在检查编译器…"
+  "Checking the compiler...": "正在检查编译器…",
+  "Tick only what you want. Each mod works on its own, except custom sounds, which is a separate build.": "只勾选你想要的。每个模组都可以单独使用，自定义声音除外，它是单独的一种构建。",
+  "XPan adds a 2.71:1 panoramic crop. The screenshot button and the recording sounds work with or without XPan; without it they are a separate build that has not been tested on a camera yet. Custom sounds play your own startup and shutter sounds; their files must be WAV, 48 kHz, mono, 16-bit PCM (see docs/usage.md for an ffmpeg command). They are embedded unchanged. Step 7 walks you through testing what you chose.": "XPan 增加 2.71:1 宽幅裁切。截图按钮和录制提示音可以和 XPan 一起用，也可以单独用；不带 XPan 时它们是另一种构建，还没有在相机上测试过。自定义声音会播放你自己的开机声和快门声；文件必须是 WAV、48 kHz、单声道、16-bit PCM（ffmpeg 命令见 docs/usage.md），会原样嵌入。第 7 步会带你测试所选的功能。",
+  "Press RATE to save a picture of the camera’s screen.": "按 RATE 保存一张相机屏幕的图片。",
+  "A short sound when you press the movie button.": "按下录像按钮时播放一段短提示音。",
+  "A short sound when a video ends.": "视频结束时播放一段短提示音。",
+  "Custom sounds can’t be combined with the other mods. Ticking it unticks them, and the other way round.": "自定义声音不能和其他模组一起使用。勾选它会取消其他模组，反之亦然。",
+  "Screenshot and recording sounds (no XPan)": "截图和录制提示音（不含 XPan）",
+  "Adds the extras you pick (the one-press screenshot, a sound when recording starts, a sound when it stops) without the XPan crop. Canon's 16:9 option stays as it is. Pick at least one extra.": "添加你选择的附加功能（一键截图、开始录制提示音、停止录制提示音），不含 XPan 裁切。佳能的 16:9 选项保持不变。请至少选择一项附加功能。",
+  "The extras were camera-tested only together with XPan. No camera test has covered a build without it.": "这些附加功能只在带 XPan 时做过相机测试。不带 XPan 的构建还没有做过相机测试。",
+  "The record indicator cannot be combined with custom startup and shutter sounds (use xpan-crop or extras).": "开始录制提示音不能和自定义开机声、快门声一起使用（请用 xpan-crop 或 extras）。",
+  "The record stop cue cannot be combined with custom startup and shutter sounds (use xpan-crop or extras).": "停止录制提示音不能和自定义开机声、快门声一起使用（请用 xpan-crop 或 extras）。",
+  "The screenshot cannot be combined with custom startup and shutter sounds (use xpan-crop or extras).": "截图不能和自定义开机声、快门声一起使用（请用 xpan-crop 或 extras）。"
 }
