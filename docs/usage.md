@@ -90,6 +90,17 @@ python3 tools/build.py \
   --output build/r5-xpan-indicator
 ```
 
+To get the extras **without the XPan crop**, use `--profile extras` with at least one of `--record-indicator`, `--record-stop-indicator` and `--screenshot` (no WAV files). It builds the same extras on the same resident runtime and leaves Canon's `16:9` option, framing, playback and review as they are. **No camera has run an `extras` image yet**; see [Extras without XPan](#extras-without-xpan---profile-extras).
+
+```sh
+python3 tools/build.py \
+  --profile extras \
+  --rom /path/to/eos-r5-221-rom.bin \
+  --toolchain /path/to/arm-none-eabi-15.2.1/bin \
+  --screenshot rate --record-indicator ding --record-stop-indicator dong \
+  --output build/r5-extras
+```
+
 The builder reads the input files you select and writes only to your selected output directory. It does not format cards, modify raw boot sectors, activate camera flags, or contact a camera. Verify the output directory contains:
 
 - `autoexec.bin` — finalized ML-formatted image (`0xE12FFF13` footer + zero 32-bit LE XOR).
@@ -161,9 +172,19 @@ Neither the builder nor the assistant enables the camera's BootDisk setting, wri
 5. Check saved JPEG dimensions and RAW crop metadata using the [documented AspectInfo fields](xpan.md#stored-crop-tags). Other still qualities/modes (M/S/C-RAW/burst/movie), active in-camera rotation `r7!=0`, and cached orientations outside `{0,2}` remain unverified or declined.
 6. Wait for card activity to stop before power-off/removal. Submit text hashes/observations through the [XPan report form](https://github.com/WhiteAvocad0/canon-r5-mod/issues/new?template=xpan-test-report.yml); **do not upload ROM dumps, photos or card images**. Optional Canon Basic debug exports are not a prerequisite for this visual test.
 
+### Extras without XPan (`--profile extras`)
+
+`--profile extras` builds the opt-in extras of `xpan-crop` (the [movie record indicator](#movie-record-indicator---record-indicator) and the [one-press screenshot](#one-press-screenshot---screenshot)) **without the XPan crop**. Each extra is selected on its own; the profile needs at least one of them, and `tools/build.py` refuses `--profile extras` with every option absent or `off`. `--startup-wav` and `--shutter-wav` are forbidden, as in `xpan-crop`. Every existing `--profile xpan-crop` command line builds what it built before.
+
+- **What is in the image.** The same boot handoff, private MMU root, headless worker and report export as `xpan-crop`, two runtime hooks (the second-core check in the boot page at `0xE0100C54` and the report refresh at `0xE02A73E6`) and the hooks of the selected extras. No crop module, menu entry, framing row, menu vector or crop hook is linked; the build fails if any crop symbol is.
+- **Sizes.** `3` hooks, `3` pages, `3` L2 tables and `122` witness pages with either or both record cues; `5/5/5/142` with the screenshot; `6/6/6/144` with all three.
+- **ROM admission** is the base R5 `2.2.1` admission, the `3` boot MMU table slices, all `148` XPan code pages (the runtime hooks sit in two of them, and the screenshot calls Canon code in pages only this list covers) and the pages of the selected extras. The menu vector resource and the framing table are not read; the framing table's page is still one of the `148`.
+- **Screenshot difference.** Without the crop there is no playback cache that recognises an XPan photo. If an XPan photo from an earlier `xpan-crop` build is shown when the JPEG is made, Canon's Resize starts on it and the dry run cancels it: a click, then three low bips, and no JPEG. The last good photo is not substituted. Show a 3:2 JPEG photo and press INFO.
+- **Evidence boundary.** Host tests only: mock-toolchain builds of every selection, the admission rules and the source guards. **No `extras` image has been run on a camera.** The extras themselves were camera-checked only inside `xpan-crop` images. Treat the first boot as a test: use a card you can remove, and check that the camera starts, that `16:9` and ▶ behave as stock, and then the extras you chose.
+
 ### Movie record indicator (`--record-indicator`)
 
-Issue [#14](https://github.com/WhiteAvocad0/canon-r5-mod/issues/14) adds two independent `xpan-crop` options. Both are **off by default**, and with both `off` the build links none of their code:
+Issue [#14](https://github.com/WhiteAvocad0/canon-r5-mod/issues/14) adds two independent options for `xpan-crop` and for [`extras`](#extras-without-xpan---profile-extras) (the same cues without the XPan crop, hardware-untested). Both are **off by default**, and with both `off` the build links none of their code:
 
 - `--record-indicator {off,ding,chirp2,2k150loud}`: a **start cue** when you press Movie REC.
 - `--record-stop-indicator {off,dong}`: a **stop cue** once when a take ends.
@@ -225,7 +246,7 @@ They count presses, submissions of both cues, settled/stopped/rejected/timeout o
 
 ### One-press screenshot (`--screenshot`)
 
-`--screenshot rate` (an `xpan-crop` option, off by default) makes RATE in ▶ save a 2400×1600 JPEG of the whole screen next to your photos. RATE in live view or a menu saves the screen, and the JPEG follows by itself about 2.5–3 s after you next open ▶ (the camera presses INFO for you; any button you press first cancels that, and INFO then delivers it). Create the folder `DCIM/R5SHOTS` on the SD card before the first use. Add it to any `xpan-crop` command, alone or with the record cues:
+`--screenshot rate` (an option of `xpan-crop` and of the hardware-untested [`extras`](#extras-without-xpan---profile-extras) profile, off by default) makes RATE in ▶ save a 2400×1600 JPEG of the whole screen next to your photos. RATE in live view or a menu saves the screen, and the JPEG follows by itself about 2.5–3 s after you next open ▶ (the camera presses INFO for you; any button you press first cancels that, and INFO then delivers it). Create the folder `DCIM/R5SHOTS` on the SD card before the first use. Add it to any `xpan-crop` command, alone or with the record cues:
 
 ```sh
 python3 tools/build.py --profile xpan-crop \
