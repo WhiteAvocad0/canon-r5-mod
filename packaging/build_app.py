@@ -141,9 +141,9 @@ _internal folder next to it; the app needs everything in that folder.
 This app is not signed with a code-signing certificate, so Microsoft Defender SmartScreen
 may say "Windows protected your PC". To open it anyway, click "More info", then "Run anyway".
 
-Preparing a card's boot markers (step 7) and the Canon Basic card preparation are offered
-on macOS only. On Windows, prepare the card on a Mac first, then use step 8 (copy
-autoexec.bin) on that card here.
+Getting a card ready (step 6) and the Canon Basic card preparation are offered on
+macOS only. On Windows, get the card ready on a Mac first, choose "My card is already
+ready" in step 6, then put the mod on that card here.
 
 """,
 }

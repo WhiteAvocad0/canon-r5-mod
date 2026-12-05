@@ -38,11 +38,12 @@ from messages import error_text, joined, message, phrase
 from cardprep import cbasic, devices as card_devices, layout, workflow as card_flow
 from gui import bundle, card, checks, runner, shots, theme
 import screenshots as screenshots_mod
-from gui.prep_state import EXPLAIN, FORMAT_WARNING, PrepState
+from gui.prep_state import EXPLAIN, PrepState
 from gui.state import CHECKING, FAILED, OK, AssistantState, default_output_dir
 from gui.theme import BUSY, DANGER, INFO, NEUTRAL, SPACE, SUCCESS, WARNING
-from gui.wizard import (BLOCKED, BOOTCARD, BOOTDISK, BUILD, CAMERA, CARD_BADGES, COPY, DONE, FEATURES, GUIDE, CAMERA_CARD_CHECKLIST, TEST_RECOVERY,
-                        NEEDS_ACTION, ROM, SKIPPED, STEP_BY_ID, STEPS, TEST, TEST_CHECKLIST, TOOLCHAIN, Wizard)
+from gui.wizard import (BLOCKED, BOOTDISK, BUILD, CAMERA, CARD, CARD_BADGES, DONE, FEATURES, GROUPS, GUIDE,
+                        CAMERA_CARD_CHECKLIST, NEEDS_ACTION, ROM, SKIPPED, STEP_BY_ID, STEPS, TEST, TEST_CHECKLIST,
+                        Wizard)
 
 
 def verify_build(out: Path):
@@ -77,11 +78,27 @@ DOCS = {
 }
 CANNOT_DO = """The assistant builds the mod on your computer. You choose the card to prepare and confirm before the assistant writes startup markers. You run the camera setup steps yourself. If the camera freezes during testing, remove the battery, then the card. See the Getting started guide for recovery."""
 CHECK_KINDS = {OK: SUCCESS, FAILED: DANGER, CHECKING: BUSY}
-STEP_KINDS = {DONE: SUCCESS, SKIPPED: NEUTRAL, BLOCKED: WARNING, NEEDS_ACTION: INFO}
-STEP_HEADLINES = {DONE: "Check passed", SKIPPED: "Skipped", BLOCKED: "Locked", NEEDS_ACTION: "To do"}
-SIDEBAR_STATUS = {DONE: "Done", SKIPPED: "Skipped", BLOCKED: "Locked", NEEDS_ACTION: "To do"}
+# A step's own result line appears once it is done; the bottom bar says what is still needed.
+STEP_HEADLINES = {DONE: "Done", SKIPPED: "Skipped"}
 XS, S, M, L, XL = (SPACE[k] for k in ("xs", "s", "m", "l", "xl"))
 CARD_INSET = 2 * M + 2  # a card's padding and border, for the width of the text inside it
+ASIDE_GAP = 48           # between the step's column and its side notes
+
+# The mod picker's own words. features.json keeps the builder's technical labels for the command line.
+PROFILE_TEXT = {
+    "xpan-crop": ("XPan panorama", "Wide 2.71:1 photos, framed live on the screen and in the viewfinder."),
+    "shutter-feedback": ("Custom startup and shutter sounds",
+                         "Your own sounds when the camera starts and when you take a photo."),
+}
+OPTION_TEXT = {
+    "screenshot": ("Screenshot button", "Press RATE to save a picture of the camera’s screen."),
+    "record_indicator": ("Sound when recording starts", "A short sound when you press the movie button."),
+    "record_stop_indicator": ("Sound when recording stops", "A short sound when a video ends."),
+}
+OPTION_ORDER = ("screenshot", "record_indicator", "record_stop_indicator")
+CHOICE_TEXT = {"ding": "Ding", "chirp2": "Chirp", "2k150loud": "Beep", "dong": "Dong", "rate": "On"}
+STATUS_SHORT = {"private-lab-verified": "Tested", "hardware-untested": "Not tested yet",
+                "experimental": "Not tested yet"}
 
 
 def open_path(path: Path) -> None:
@@ -171,20 +188,21 @@ class Callout:
 class StatusLine:
     """One status: an icon in the status colour and the message beside it."""
 
-    def __init__(self, app, parent, pady=(S, 0)):
+    def __init__(self, app, parent, pady=(S, 0), *, row=False, inset=0):
         ttk = app.ttk
         self.app = app
-        self.frame = ttk.Frame(parent)
+        self.prefix = "Row." if row else ""
+        self.frame = ttk.Frame(parent, style="Row.TFrame" if row else "TFrame")
         self.frame.pack(fill="x", pady=pady)
-        self.icon = ttk.Label(self.frame, width=2, style=f"Status.{NEUTRAL}.Icon.TLabel")
+        self.icon = ttk.Label(self.frame, width=2, style=f"{self.prefix}Status.{NEUTRAL}.Icon.TLabel")
         self.icon.pack(side="left", anchor="n")
-        self.text = ttk.Label(self.frame, justify="left", style=f"Status.{NEUTRAL}.TLabel")
+        self.text = ttk.Label(self.frame, justify="left", style=f"{self.prefix}Status.{NEUTRAL}.TLabel")
         self.text.pack(side="left", anchor="n", fill="x")
-        app.wrap(self.text, 24, full=True)
+        app.wrap(self.text, 24 + inset, full=True)
 
     def set(self, kind, text):
-        self.app.words.configure(self.icon, text=theme.GLYPHS[kind], style=f"Status.{kind}.Icon.TLabel")
-        self.app.words.configure(self.text, text=text, style=f"Status.{kind}.TLabel")
+        self.app.words.configure(self.icon, text=theme.GLYPHS[kind], style=f"{self.prefix}Status.{kind}.Icon.TLabel")
+        self.app.words.configure(self.text, text=text, style=f"{self.prefix}Status.{kind}.TLabel")
 
     def show_check(self, check):
         self.set(CHECK_KINDS.get(check.status, NEUTRAL), check.message or "Not checked yet.")
@@ -221,7 +239,7 @@ class Busy:
 
 
 class App:
-    def __init__(self, tk, ttk, filedialog, messagebox, tkfont, *, root=None, appearance=None):
+    def __init__(self, tk, ttk, filedialog, messagebox, tkfont, *, root=None, appearance=None, welcome=False):
         self.tk, self.ttk, self.filedialog, self.messagebox = tk, ttk, filedialog, messagebox
         self.state = AssistantState()
         self.events: queue.Queue = queue.Queue()
@@ -243,7 +261,12 @@ class App:
         self._need_rows = []
         self._inners = {}  # step -> the scrolled frame holding its content
         self._detecting = False  # the toolchain search is running
-        self._column = theme.DEFAULT_WINDOW[0] - theme.SIDEBAR_WIDTH - 2 * XL
+        self._column = theme.MAIN_COLUMN
+        self._wide = True  # side notes beside the step's column (False: below it)
+        self._layouts = []  # each step's (inner, column, aside box, rules, aside)
+        self._aside_wrapped = []
+        self._language_menus = []
+        self.asides, self._aside_tech = {}, {}
 
         self.root = tk.Tk() if root is None else root
         self.theme = theme.apply(self.root, ttk, tkfont, appearance=appearance)
@@ -253,15 +276,16 @@ class App:
         height = max(theme.MIN_WINDOW[1], min(theme.DEFAULT_WINDOW[1], self.root.winfo_screenheight() - 120))
         self.root.geometry(f"{width}x{height}")
 
-        shell = ttk.Frame(self.root)
+        shell = self.shell = ttk.Frame(self.root)
         shell.pack(fill="both", expand=True)
         self.sidebar = self._sidebar(shell)
-        self.sidebar_rule = ttk.Separator(shell, orient="vertical")
+        self.sidebar_rule = self._hairline(shell, vertical=True)
         self.sidebar_rule.pack(side="left", fill="y")
         main = ttk.Frame(shell)
         main.pack(side="left", fill="both", expand=True)
         self._help_menu()
-        self._language_header(main)
+        self._toolbar(main)
+        self._translate_menu()
         footer = self._footer(main)
         self.content = ttk.Frame(main)
         self.content.pack(fill="both", expand=True)
@@ -273,12 +297,15 @@ class App:
         self._rom_tab()
         self._bootdisk_panel()
         self._features_tab()
-        self._toolchain_tab()
         self._build_tab()
-        self._prep_tab()
-        self._card_tab()
+        self._card_panel()
         self._test_panel()
         self._screenshots_panel()
+        # The first screen covers the window until the person starts; tests and --self-test skip it.
+        self.welcome = self._welcome() if welcome else None
+        if self.welcome is not None:
+            shell.pack_forget()
+            self.welcome.pack(fill="both", expand=True)
         self._bind_scrolling()
         self.content.bind("<Configure>", lambda event: self._set_column(event.width - self.scrollbar_width))
         self._compact = None
@@ -304,10 +331,20 @@ class App:
         return max(160, width if full else min(self.theme.text_wrap, width))
 
     def _set_column(self, width):
-        column = max(160, width - 2 * XL)
-        if column == self._column:
+        """Lay out the step for the content area's width: side notes beside the step's column when
+        there is room, below it otherwise."""
+        available = max(160, width - 2 * XL)
+        wide = available >= theme.MAIN_COLUMN + ASIDE_GAP + theme.ASIDE_WIDTH
+        column = available - ASIDE_GAP - theme.ASIDE_WIDTH if wide else available
+        if (column, wide) == (self._column, self._wide):
             return
         self._column = column
+        if wide != self._wide:
+            self._wide = wide
+            for layout in self._layouts:
+                self._place_aside(layout, wide)
+        for label in self._aside_wrapped:
+            label.configure(wraplength=self._aside_wrap())
         for label, inset, full in self._wrapped:
             label.configure(wraplength=self._wrap_width(inset, full))
         self._wrap_needs()
@@ -462,71 +499,157 @@ class App:
         canvas.create_text(size / 2, size / 2, text=text or theme.GLYPHS[kind], fill=glyph_colour,
                            font=self.theme.fonts["eyebrow"])
 
-    # -- frame: sidebar, menu, footer --------------------------------------------
+    def draw_logo(self, canvas, size, background):
+        """The app mark: an ink squircle holding a lens ring and a vermilion dot."""
+        p = self.theme.palette
+        canvas.configure(background=background, width=size, height=size)
+        canvas.delete("all")
+        r = round(size * 0.28)
+        x1 = y1 = 0
+        x2 = y2 = size - 1
+        points = (x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r, x2, y2 - r, x2, y2, x2 - r, y2,
+                  x1 + r, y2, x1, y2, x1, y2 - r, x1, y1 + r, x1, y1)
+        canvas.create_polygon(points, smooth=True, fill=p.accent, outline=p.accent)
+        ring = size * 0.24
+        c = size / 2
+        canvas.create_oval(c - ring, c - ring, c + ring, c + ring, outline=p.on_accent, width=max(1.5, size / 14))
+        dot = size * 0.085
+        dx, dy = size * 0.73, size * 0.27
+        canvas.create_oval(dx - dot, dy - dot, dx + dot, dy + dot, fill=p.signal, outline=p.signal)
+
+    def draw_step_mark(self, canvas, state, background, number):
+        """A sidebar step mark: the current step is a filled ink circle, a finished step an ink tick,
+        a later step an outlined number (fainter when it is locked)."""
+        p, f = self.theme.palette, self.theme.fonts
+        size = int(canvas.cget("width"))
+        canvas.configure(background=background)
+        canvas.delete("all")
+        c = size / 2
+        if state == "current":
+            canvas.create_oval(1, 1, size - 2, size - 2, fill=p.accent, outline=p.accent)
+            canvas.create_text(c, c, text=str(number), fill=p.on_accent, font=f["eyebrow"])
+        elif state == DONE:
+            canvas.create_line(size * 0.24, size * 0.52, size * 0.43, size * 0.70, size * 0.77, size * 0.32,
+                               fill=p.accent, width=2, capstyle="round", joinstyle="round")
+        elif state == SKIPPED:
+            canvas.create_text(c, c, text="–", fill=p.text_muted, font=f["eyebrow"])
+        else:
+            colour = p.text_disabled if state == BLOCKED else p.text_muted
+            canvas.create_oval(1, 1, size - 2, size - 2, outline=colour if state == BLOCKED else p.border_strong,
+                               width=1)
+            canvas.create_text(c, c, text=str(number), fill=colour, font=f["eyebrow"])
+
+    def _dot(self, parent, background=None, size=6):
+        """The vermilion camera-visit dot."""
+        p = self.theme.palette
+        dot = self.tk.Canvas(parent, width=size, height=size, highlightthickness=0, borderwidth=0,
+                             background=background or p.bg)
+        dot.create_oval(0, 0, size - 1, size - 1, fill=p.signal, outline=p.signal)
+        return dot
+
+    def _hairline(self, parent, vertical=False, inner=False):
+        """A one-pixel rule (ttk's separator draws a bevel); inner rules divide rows of a list."""
+        p = self.theme.palette
+        return self.tk.Frame(parent, background=p.hover if inner else p.border, borderwidth=0, highlightthickness=0,
+                             **({"width": 1} if vertical else {"height": 1}))
+
+    # -- frame: sidebar, toolbar, footer ----------------------------------------------
 
     def _sidebar(self, parent):
-        ttk, tk, p, f = self.ttk, self.tk, self.theme.palette, self.theme.fonts
+        ttk, tk, p = self.ttk, self.tk, self.theme.palette
         side = ttk.Frame(parent, style="Sidebar.TFrame", padding=(M, L, M, M), width=theme.SIDEBAR_WIDTH)
         side.pack(side="left", fill="y")
         side.pack_propagate(False)
         brand = ttk.Frame(side, style="Sidebar.TFrame")
         brand.pack(fill="x", padx=S)
-        self.words.widget(ttk.Label, brand, text="Canon R5 mod", style="Sidebar.Title.TLabel").pack(side="left")
-        self.words.widget(ttk.Label, brand, text="Prototype", style="SidebarBadge.TLabel").pack(side="left", padx=(S, 0))
-        self.words.widget(ttk.Label, side, text="R5 Mod Assistant", style="Sidebar.Caption.TLabel").pack(anchor="w", padx=S, pady=(2, 0))
-        self.words.widget(ttk.Label, side, text="Steps", style="Sidebar.Eyebrow.TLabel").pack(anchor="w", padx=S, pady=(M + S, S))
+        logo = tk.Canvas(brand, highlightthickness=0, borderwidth=0)
+        self.draw_logo(logo, 30, p.surface)
+        logo.pack(side="left")
+        names = ttk.Frame(brand, style="Sidebar.TFrame")
+        names.pack(side="left", padx=(10, 0))
+        self.words.widget(ttk.Label, names, text="R5 Mod Assistant", style="Sidebar.Title.TLabel").pack(anchor="w")
+        self.words.widget(ttk.Label, names, text="Prototype", style="Sidebar.Caption.TLabel").pack(anchor="w")
+
+        progress = ttk.Frame(side, style="Sidebar.TFrame")
+        progress.pack(fill="x", padx=S, pady=(L, 0))
+        self.progress_label = self.words.widget(ttk.Label, progress, text="", style="Sidebar.Caption.TLabel")
+        self.progress_label.pack(anchor="w")
+        self.progress_bar = tk.Canvas(progress, height=3, highlightthickness=0, borderwidth=0, background=p.border)
+        self.progress_bar.pack(fill="x", pady=(6, 0))
+        self.progress_bar.bind("<Configure>", lambda _e: self._paint_progress())
+        self._progress = 0.0
+
+        # The tools and the path switch sit at the bottom of the sidebar.
+        bottom = ttk.Frame(side, style="Sidebar.TFrame")
+        bottom.pack(side="bottom", fill="x")
+        self._hairline(bottom).pack(fill="x", pady=(0, S))
+        tools = ttk.Frame(bottom, style="Sidebar.TFrame")
+        tools.pack(fill="x")
+        self.tool_rows = {}
+        parts = self._side_row(tools, shots.SCREENSHOTS, "Get your screenshots",
+                               lambda: self._open_utility(shots.SCREENSHOTS))
+        parts[0].pack(fill="x")
+        self.tool_rows[shots.SCREENSHOTS] = {"parts": parts, "hover": False}
+        # Switches between the full setup and the short "Update my card" path, from any step.
+        self.mode_link = self.words.widget(ttk.Button, bottom, text="", style="Sidebar.Link.TButton", cursor="hand2",
+                                           command=self._switch_mode)
+        self.mode_label = self.words.widget(ttk.Label, bottom, text="", style="Sidebar.Caption.TLabel", justify="left",
+                                            wraplength=theme.SIDEBAR_WIDTH - 2 * M - 2 * S)
+        self.mode_label.pack(anchor="w", padx=S, pady=(S, 0))
+
         rows = ttk.Frame(side, style="Sidebar.TFrame")
-        rows.pack(fill="x")
+        rows.pack(fill="x", pady=(S, 0))
+        self.group_labels = {key: self.words.widget(ttk.Label, rows, text=title, style="Sidebar.Eyebrow.TLabel")
+                             for key, title in GROUPS.items()}
         self.side_rows = {}
         for info in STEPS:
-            parts = self._side_row(rows, info.id, info.title, lambda s=info.id: self._sidebar_clicked(s))
+            parts = self._side_row(rows, info.id, info.title, lambda s=info.id: self._sidebar_clicked(s),
+                                   camera_visit=info.camera_visit)
             parts[0].bind("<Up>", lambda _e, s=info.id: self._side_focus(s, -1))
             parts[0].bind("<Down>", lambda _e, s=info.id: self._side_focus(s, 1))
             self.side_rows[info.id] = {"parts": parts, "hover": False}
         self._side_path = None
-        self.mode_label = self.words.widget(ttk.Label, side, text="", style="Sidebar.Caption.TLabel", justify="left",
-                                    wraplength=theme.SIDEBAR_WIDTH - 3 * M - 2 * S)
-        self.mode_label.pack(anchor="w", padx=S, pady=(M, 0))
-        # Switches between the full setup and the short "Update my card" path, from any step.
-        self.mode_link = self.words.widget(ttk.Button, side, text="", style="Sidebar.Link.TButton", cursor="hand2",
-                                    command=self._switch_mode)
-        self.mode_link.pack(anchor="w", padx=S, pady=(XS, 0))
-        # Compact windows expose this utility in the Steps menu.
-        self.words.widget(ttk.Label, side, text="Tools", style="Sidebar.Eyebrow.TLabel").pack(anchor="w", padx=S, pady=(M, XS))
-        tools = ttk.Frame(side, style="Sidebar.TFrame")
-        tools.pack(fill="x")
-        self.tool_rows = {}
-        parts = self._side_row(tools, shots.SCREENSHOTS, shots.TITLE, lambda: self._open_utility(shots.SCREENSHOTS))
-        parts[0].pack(fill="x")
-        self.words.configure(parts[4], text="Convert card screenshots")
-        self.tool_rows[shots.SCREENSHOTS] = {"parts": parts, "hover": False}
         return side
 
-    def _side_row(self, parent, key, text, on_click):
-        """A sidebar row: a focus bar, a round mark, a title and a status caption."""
+    def _side_row(self, parent, key, text, on_click, camera_visit=False):
+        """A sidebar row: a mark, a title and, for camera visits, a vermilion dot and "Camera visit"."""
         tk, p, f = self.tk, self.theme.palette, self.theme.fonts
         row = tk.Frame(parent, background=p.surface, highlightthickness=1, highlightbackground=p.surface,
                        highlightcolor=p.focus, takefocus=1, cursor="hand2")
-        bar = tk.Frame(row, width=1, background=p.surface)
+        bar = tk.Frame(row, width=0, background=p.surface)
         bar.grid(row=0, column=0, rowspan=2, sticky="ns")
-        mark = tk.Canvas(row, width=22, height=22, highlightthickness=0, borderwidth=0, background=p.surface)
-        mark.grid(row=0, column=1, rowspan=2, padx=(S, 10), pady=S)
+        mark = tk.Canvas(row, width=20, height=20, highlightthickness=0, borderwidth=0, background=p.surface)
+        mark.grid(row=0, column=1, rowspan=2, sticky="n", padx=(S, 10), pady=(7, 7))
         title = self.words.widget(tk.Label, row, text=text, anchor="w", justify="left", background=p.surface,
-                         foreground=p.text, font=f["body"], borderwidth=0, padx=0, pady=0)
-        title.grid(row=0, column=2, sticky="sw", pady=(S, 0))
-        status = self.words.widget(tk.Label, row, text="", anchor="w", justify="left", wraplength=theme.SIDEBAR_WIDTH - 5 * M,
-                          background=p.surface, foreground=p.text_muted,
-                          font=f["caption"], borderwidth=0, padx=0, pady=0)
-        status.grid(row=1, column=2, sticky="nw", pady=(0, S))
+                                  foreground=p.text, font=f["body"], borderwidth=0, padx=0, pady=0)
+        title.grid(row=0, column=2, sticky="w", pady=(8, 8))
+        status = tk.Frame(row, background=p.surface)
+        if camera_visit:
+            title.grid_configure(pady=(7, 0))
+            status.grid(row=1, column=2, sticky="w", pady=(1, 7))
+            dot = self._dot(status, p.surface)
+            dot.pack(side="left", pady=(1, 0))
+            label = self.words.widget(tk.Label, status, text="Camera visit", background=p.surface, foreground=p.warning,
+                                      font=f["caption"], borderwidth=0, padx=0, pady=0)
+            label.pack(side="left", padx=(5, 0))
+            status.label, status.dot = label, dot
         row.columnconfigure(2, weight=1)
         parts = (row, bar, mark, title, status)
-        for widget in parts:
+        widgets = list(parts) + ([status.label, status.dot] if camera_visit else [])
+        for widget in widgets:
             widget.bind("<Button-1>", lambda _e: on_click())
             widget.bind("<Enter>", lambda _e: self._side_hover(key, True))
             widget.bind("<Leave>", lambda _e: self._side_hover(key, False))
         for binding in ("<Return>", "<KP_Enter>", "<space>"):
             row.bind(binding, lambda _e: on_click())
         return parts
+
+    def _paint_progress(self):
+        canvas, p = self.progress_bar, self.theme.palette
+        width = canvas.winfo_width()
+        canvas.delete("all")
+        if width > 1 and self._progress > 0:
+            canvas.create_rectangle(0, 0, max(3, round(width * self._progress)), 3, fill=p.signal, outline="")
 
     def _help_menu(self):
         bar = self.tk.Menu(self.root)
@@ -535,16 +658,19 @@ class App:
             help_menu.add_command(label=label, command=lambda p=path: open_document(p))
         bar.add_cascade(label="Help", menu=help_menu)
         self.menu_bar, self.help_menu = bar, help_menu
-        self._translate_menu()
         self.root.configure(menu=bar)
 
     def _translate_menu(self):
-        for index, label in enumerate(DOCS):
-            self.help_menu.entryconfigure(index, label=self.words.render(label))
+        for menu in (self.help_menu, self.toolbar_help):
+            for index, label in enumerate(DOCS):
+                menu.entryconfigure(index, label=self.words.render(label))
         self.menu_bar.entryconfigure("end", label=self.words.render("Help"))
 
-    def _change_language(self, _event=None):
-        language = tuple(LANGUAGES)[self.language_menu.current()]
+    def _change_language(self, event=None):
+        combo = event.widget if event is not None and event.widget in self._language_menus else self.language_menu
+        language = tuple(LANGUAGES)[combo.current()]
+        for other in self._language_menus:
+            other.set(LANGUAGES[language])
         if language == self.words.language:
             return
         self.words.select(language)
@@ -553,25 +679,19 @@ class App:
         self.wizard.save()
         self.root.title(self.words.render("R5 Mod Assistant (prototype)"))
         self._translate_menu()
-        for view in self.state.option_views():
-            self._show_option(view)
+        # Only repaint: a language change must not start checks or card operations.
+        self._refresh_features()
+        self._refresh_mod_list()
         self._refresh_cbasic()
         self._refresh_prep()
         self._refresh_shots()
 
-    def _show_option(self, view):
-        combo = self.option_widgets[view.id][0]
-        combo.configure(values=[self.words.render(c.label) for c in view.choices])
-        index = next(i for i, c in enumerate(view.choices) if c.value == view.value)
-        combo.current(index)
-        return view.choices[index]
-
-    def _disclosure(self, parent, title):
+    def _disclosure(self, parent, title, pady=(M, 0)):
         """Return a content frame opened by the labelled disclosure above it."""
         button = self.words.widget(self.ttk.Button, parent, text=message(
             "▸  {title}",
             title=phrase(title)), style="Toggle.TButton")
-        button.pack(anchor="w", pady=(M, 0))
+        button.pack(anchor="w", pady=pady)
         body = self.ttk.Frame(parent)
 
         def toggle():
@@ -595,7 +715,7 @@ class App:
         if compact:
             self.sidebar.pack_forget()
             self.sidebar_rule.pack_forget()
-            self.step_menu_button.pack(side="left")
+            self.step_menu_button.pack(side="left", padx=(0, S), before=self.toolbar_title)
         else:
             self.step_menu_button.pack_forget()
             self.sidebar.pack(side="left", fill="y", before=main)
@@ -610,58 +730,212 @@ class App:
             menu.add_command(label=label, command=lambda key=step_id: self._sidebar_clicked(key))
         menu.add_separator()
         if wiz.saved.mode == "update" or not wiz.one_time_done():
-            label = "Show all nine steps" if wiz.saved.mode == "update" else "Update my card instead"
+            label = "Show all steps" if wiz.saved.mode == "update" else "Update my card instead"
             menu.add_command(label=self.words.render(label), command=self._switch_mode)
-        menu.add_command(label=self.words.render(shots.TITLE), command=lambda: self._open_utility(shots.SCREENSHOTS))
+        menu.add_command(label=self.words.render("Get your screenshots"),
+                         command=lambda: self._open_utility(shots.SCREENSHOTS))
 
-    def _language_header(self, main):
-        header = self.ttk.Frame(main, padding=(XL, S))
+    def _language_combo(self, parent):
+        combo = self.ttk.Combobox(parent, state="readonly", values=tuple(LANGUAGES.values()), width=9,
+                                  style="Ghost.TCombobox")
+        combo.set(LANGUAGES[self.words.language])
+        combo.bind("<<ComboboxSelected>>", self._change_language)
+        self._language_menus.append(combo)
+        return combo
+
+    def _toolbar(self, main):
+        """The window's top bar: the part of the setup you are in, the language and Help."""
+        header = self.ttk.Frame(main, style="Toolbar.TFrame", padding=(XL, 10, M, 10))
         header.pack(side="top", fill="x")
-        self.step_menu_button = self.words.widget(self.ttk.Menubutton, header, text="Steps")
+        self._hairline(main).pack(side="top", fill="x")
+        self.step_menu_button = self.words.widget(self.ttk.Menubutton, header, text="Steps", style="Ghost.TMenubutton")
         self.step_menu = self.tk.Menu(self.step_menu_button, tearoff=False, postcommand=self._populate_step_menu)
         self.step_menu_button.configure(menu=self.step_menu)
+        self.toolbar_title = self.words.widget(self.ttk.Label, header, text="", style="Toolbar.TLabel")
+        self.toolbar_title.pack(side="left")
+        self.help_button = self.words.widget(self.ttk.Menubutton, header, text="Help", style="Ghost.TMenubutton")
+        self.toolbar_help = self.tk.Menu(self.help_button, tearoff=False)
+        for label, path in DOCS.items():
+            self.toolbar_help.add_command(label=label, command=lambda p=path: open_document(p))
+        self.help_button.configure(menu=self.toolbar_help)
+        self.help_button.pack(side="right")
+        self.language_menu = self._language_combo(header)
+        self.language_menu.pack(side="right", padx=(0, XS))
         self.language_label = self.words.widget(self.ttk.Label, header, text="Language", style="Caption.TLabel")
-        self.language_menu = self.ttk.Combobox(header, state="readonly", values=tuple(LANGUAGES.values()), width=10)
-        self.language_menu.set(LANGUAGES[self.words.language])
-        self.language_menu.bind("<<ComboboxSelected>>", self._change_language)
-        self.language_menu.pack(side="right")
-        self.language_label.pack(side="right", padx=(0, S))
+        self.language_label.pack(side="right", padx=(0, XS))
 
     def _footer(self, parent):
         footer = self.ttk.Frame(parent)
         footer.pack(side="bottom", fill="x")
-        self.ttk.Separator(footer, orient="horizontal").pack(fill="x")
-        nav = self.ttk.Frame(footer, padding=(XL, M))
+        self._hairline(footer).pack(fill="x")
+        nav = self.ttk.Frame(footer, padding=(XL, 12, M + XS, 12))
         nav.pack(fill="x")
         self.back_button = self.words.widget(self.ttk.Button, nav, text="Back", command=self._back)
         self.back_button.grid(row=0, column=0, sticky="w")
-        self.next_button = self.words.widget(self.ttk.Button, nav, text="Next", command=self._next, style="Primary.TButton")
+        self.next_button = self.words.widget(self.ttk.Button, nav, text="Continue", command=self._next,
+                                             style="Primary.TButton")
         self.next_button.grid(row=0, column=2, sticky="e")
-        self.nav_note = self.words.widget(self.ttk.Label, nav, text="", style="Caption.TLabel", wraplength=380, justify="right")
+        self.nav_note = self.words.widget(self.ttk.Label, nav, text="", style="Caption.TLabel", wraplength=380,
+                                          justify="left")
         self.nav_note.grid(row=0, column=1, sticky="ew", padx=M)
         nav.columnconfigure(1, weight=1)
         self.nav_note.bind("<Configure>", lambda e: self.nav_note.configure(wraplength=max(100, e.width - 2)))
         return footer
 
+    # -- the first screen --------------------------------------------------------------
+
+    def _welcome(self):
+        """The first screen: start or continue the setup, or update a card. No sidebar."""
+        ttk, p = self.ttk, self.theme.palette
+        page = ttk.Frame(self.root, padding=(XL, M, M, XL))
+        top = ttk.Frame(page)
+        top.pack(fill="x")
+        self._language_combo(top).pack(side="right")
+        column = ttk.Frame(page)
+        column.place(relx=0.5, rely=0.46, anchor="center")
+        logo = self.tk.Canvas(column, highlightthickness=0, borderwidth=0)
+        self.draw_logo(logo, 56, p.bg)
+        logo.pack(anchor="w")
+        wrap = 520
+        self.words.widget(ttk.Label, column, text="Welcome to R5 Mod Assistant", style="Heading.TLabel").pack(
+            anchor="w", pady=(L, 0))
+        self.words.widget(ttk.Label, column, style="Body.TLabel", justify="left", wraplength=wrap, text=(
+            "Add XPan and other mods to your Canon EOS R5. The app guides you one step at a time, and tells "
+            "you when to go to your camera.")).pack(anchor="w", pady=(S, 0))
+        box = ttk.Frame(column, style="List.TFrame")
+        box.pack(fill="x", pady=(L, 0))
+        self.welcome_rows = {}
+        for key, title, button_text, command in (
+                ("setup", "Set up for the first time", "Start setup", self._welcome_setup),
+                ("update", "Update my card", "Update", self._welcome_update)):
+            if key == "update":
+                self._hairline(box, inner=True).pack(fill="x")
+            row = ttk.Frame(box, style="Row.TFrame", padding=(M, 14))
+            row.pack(fill="x")
+            texts = ttk.Frame(row, style="Row.TFrame")
+            texts.pack(side="left", fill="x", expand=True)
+            heading = self.words.widget(ttk.Label, texts, text=title, style="Row.Strong.TLabel")
+            heading.pack(anchor="w")
+            note = self.words.widget(ttk.Label, texts, text="", style="Row.Caption.TLabel", justify="left",
+                                     wraplength=wrap - 160)
+            note.pack(anchor="w", pady=(2, 0))
+            button = self.words.widget(ttk.Button, row, text=button_text, command=command,
+                                       style="Primary.TButton" if key == "setup" else "TButton")
+            button.pack(side="right", padx=(M, 0))
+            self.welcome_rows[key] = (heading, note, button)
+        self.words.widget(ttk.Label, column, text="What you’ll need", style="Section.TLabel").pack(
+            anchor="w", pady=(L, XS))
+        needs = ttk.Frame(column)
+        needs.pack(fill="x")
+        needs.columnconfigure(1, weight=1)
+        for row, need in enumerate(GUIDE[CAMERA].needs):
+            self._hairline(needs).grid(row=2 * row, column=0, columnspan=2, sticky="we")
+            self.words.widget(ttk.Label, needs, text=need.what, style="Strong.TLabel").grid(
+                row=2 * row + 1, column=0, sticky="nw", padx=(0, M), pady=S)
+            self.words.widget(ttk.Label, needs, text=need.detail, style="Muted.TLabel", justify="left",
+                              wraplength=wrap - 140).grid(row=2 * row + 1, column=1, sticky="w", pady=S)
+        self.words.widget(ttk.Label, column, style="Caption.TLabel", justify="left", wraplength=wrap, text=(
+            "A community project, not made or supported by Canon. You use it at your own risk.")).pack(
+            anchor="w", pady=(L, 0))
+        return page
+
+    def _refresh_welcome(self):
+        if self.welcome is None:
+            return
+        w = self.wizard
+        started = w.saved.camera_confirmed or w.current != CAMERA
+        heading, note, button = self.welcome_rows["setup"]
+        self.words.configure(heading, text="Continue setup" if started else "Set up for the first time")
+        info = STEP_BY_ID[w.current]
+        self.words.configure(note, text=message("Pick up at step {number}: {title}.", number=info.number,
+                                                title=phrase(info.title)) if started else
+                             "About 30 minutes, with three short visits to your camera.")
+        self.words.configure(button, text="Continue" if started else "Start setup")
+        heading, note, button = self.welcome_rows["update"]
+        missing = w.one_time_done()
+        self.words.configure(note, text="Change your mods and put a new build on your card." if not missing else
+                             "For later: once steps 1 to 3 are done, change your mods here.")
+        button.configure(state="disabled" if missing else "normal")
+
+    def _leave_welcome(self):
+        if self.welcome is not None and self.welcome.winfo_manager():
+            self.welcome.pack_forget()
+            self.shell.pack(fill="both", expand=True)
+        self.refresh()
+
+    def _welcome_setup(self):
+        if self.wizard.saved.mode == "update":
+            self.wizard.start_full()
+        self._leave_welcome()
+
+    def _welcome_update(self):
+        self._update_path()
+        self._leave_welcome()
+
     # -- steps ---------------------------------------------------------------------
 
+    def _place_aside(self, layout, wide):
+        inner, column, box, rule_v, rule_h, aside = layout
+        column.grid(row=0, column=0, sticky="nwe")
+        for widget in (rule_v, rule_h, aside):
+            widget.pack_forget()
+        if wide:
+            inner.columnconfigure(1, minsize=theme.ASIDE_WIDTH)
+            box.grid(row=0, column=1, sticky="nw", padx=(ASIDE_GAP, 0), pady=(XS, 0))
+            rule_v.pack(side="left", fill="y")
+            aside.pack(side="left", fill="both", padx=(L, 0))
+        else:
+            inner.columnconfigure(1, minsize=0)
+            box.grid(row=1, column=0, sticky="nwe", pady=(XL, 0))
+            rule_h.pack(side="top", fill="x")
+            aside.pack(side="top", fill="x", pady=(M, 0))
+
+    def _aside_wrap(self):
+        return theme.ASIDE_WIDTH - L if self._wide else self._column
+
+    def _aside_text(self, parent, text, style="Aside.TLabel", pady=(XS, 0)):
+        label = self.words.widget(self.ttk.Label, parent, text=text, style=style, justify="left",
+                                  wraplength=self._aside_wrap())
+        label.pack(anchor="w", fill="x", pady=pady)
+        self._aside_wrapped.append(label)
+        return label
+
+    def _aside_note(self, step_id, title, text="", warning=False):
+        """A side note: a short bold title and plain text, no box."""
+        notes = self.asides[step_id]
+        if not notes.winfo_children():
+            self._hairline(self._aside_tech[step_id]).pack(fill="x", pady=(0, M),
+                                                                                    before=self._aside_tech[step_id].winfo_children()[0])
+        note = self.ttk.Frame(notes)
+        note.pack(fill="x", pady=(0, L))
+        self._aside_text(note, title, "Aside.Warning.Title.TLabel" if warning else "Aside.Title.TLabel", pady=(0, 0))
+        if text:
+            self._aside_text(note, text)
+        return note
+
+    def _aside_link(self, parent, text, command):
+        button = self.words.widget(self.ttk.Button, parent, text=text, style="Link.TButton", cursor="hand2",
+                                   command=command)
+        button.pack(anchor="w", pady=(XS, 0))
+        return button
+
     def _panel(self, step_id: str, extra_details: str = "", *, utility: bool = False):
-        """A wizard step: its title, what and why, what you do, a body for its controls, the
-        app's check of the step, and a Details expander with the technical facts. A utility
-        (outside the setup steps) has the same shape without the step's check."""
+        """A wizard step: where you are (on this computer or at the camera), its title and what it is for,
+        a body for its controls, the step's result once it is done, and side notes with the technical
+        details. A utility (outside the setup steps) has the same shape without the step's result."""
         tk, ttk, p = self.tk, self.ttk, self.theme.palette
         if utility:
-            title, guide = shots.TITLE, shots.GUIDE
+            title, guide, visit = shots.TITLE, shots.GUIDE, False
             eyebrow = "Tool  ·  Outside setup"
         else:
             info, guide = STEP_BY_ID[step_id], GUIDE[step_id]
-            title = info.title
-            eyebrow = message("Step {number}  ·  One-time setup" if info.one_time else "Step {number}", number=info.number)
+            title, visit = info.title, info.camera_visit
+            eyebrow = message("Step {number} of {total}", number=info.number, total=len(STEPS))
         frame = ttk.Frame(self.content)
         canvas = tk.Canvas(frame, highlightthickness=0, borderwidth=0, background=p.bg, yscrollincrement=1)
         bar = ttk.Scrollbar(frame, orient="vertical", command=canvas.yview, style="Thin.Vertical.TScrollbar")
         self.scrollbar_width = bar.winfo_reqwidth()
-        inner = ttk.Frame(canvas, padding=(XL, L, XL, XL))
+        inner = ttk.Frame(canvas, padding=(XL, XL, XL, XL))
         window = canvas.create_window((0, 0), window=inner, anchor="nw")
 
         def sync(_e=None):
@@ -681,43 +955,82 @@ class App:
         canvas.configure(yscrollcommand=bar.set)
         canvas.pack(side="left", fill="both", expand=True)
 
-        top = ttk.Frame(inner)
+        inner.columnconfigure(0, weight=1)
+        column = ttk.Frame(inner)
+        box = ttk.Frame(inner)
+        layout = (inner, column, box, self._hairline(box, vertical=True), self._hairline(box), ttk.Frame(box))
+        self._layouts.append(layout)
+        self._place_aside(layout, self._wide)
+        aside = layout[5]
+        notes, tech = ttk.Frame(aside), ttk.Frame(aside)
+        notes.pack(fill="x")
+        tech.pack(fill="x")
+
+        top = ttk.Frame(column)
         top.pack(anchor="w", fill="x")
-        self.words.widget(ttk.Label, top, text=eyebrow, style="Eyebrow.TLabel").pack(side="left")
-        card_size = None if utility else guide.card
-        if card_size and step_id != ROM:
-            self._badge(top, card_size).pack(side="left", padx=(M, 0))
-        self._text(inner, title, "Heading.TLabel", pady=(XS, 0), full=True)
-        self._text(inner, guide.why, pady=(M, 0))
-        body = ttk.Frame(inner)
+        self.words.widget(ttk.Label, top, text=eyebrow, style="Caption.TLabel").pack(side="left")
+        if not utility:
+            self.words.widget(ttk.Label, top, text="·", style="Caption.TLabel").pack(side="left", padx=XS + 2)
+            if visit:
+                self._dot(top).pack(side="left", padx=(0, 5))
+                self.words.widget(ttk.Label, top, text="Camera visit", style="Signal.Caption.TLabel").pack(side="left")
+            else:
+                self.words.widget(ttk.Label, top, text="On this computer", style="Caption.TLabel").pack(side="left")
+        self._text(column, title, "Heading.TLabel", pady=(6, 0), full=True)
+        self._text(column, guide.why, "Muted.TLabel", pady=(S, 0))
+        body = ttk.Frame(column)
         body.pack(fill="x", pady=(S, 0))
-        check = None if utility or step_id == ROM else Callout(self, inner, pady=(L, 0))
-        if step_id not in (ROM, BOOTDISK, CAMERA):
-            help_box = self._disclosure(inner, "Step-by-step instructions")
+        check = None if utility or step_id == ROM else Callout(self, column, pady=(L, 0))
+        if utility:
+            help_box = self._disclosure(column, "Step-by-step instructions")
             if isinstance(guide.todo, str):
                 self._text(help_box, guide.todo)
             else:
                 self._list(help_box, guide.todo, numbered=True)
-            if getattr(guide, "needs", ()):
-                self._needs_box(help_box, guide.needs, "What you’ll need")
-        details_box = self._disclosure(inner, "Details")
-        self._text(details_box, joined("\n\n", (t for t in (guide.details, extra_details) if t)),
-                   "Details.TLabel", inset=CARD_INSET)
+        details_box = self._disclosure(tech, "Technical details", pady=(0, 0))
+        self._aside_text(details_box, joined("\n\n", (t for t in (guide.details, extra_details) if t)),
+                         "Details.TLabel")
         (self.utilities if utility else self.panels)[step_id] = (frame, check, canvas)
         self._inners[step_id] = inner
+        self.asides[step_id], self._aside_tech[step_id] = notes, tech
         return body
+
+    def _list_box(self, parent, pady=(0, 0)):
+        """A white list with a hairline border; add rows with _list_row."""
+        box = self.ttk.Frame(parent, style="List.TFrame", padding=1)
+        box.pack(fill="x", pady=pady)
+        return box
+
+    def _list_row(self, box, padding=(M, 12)):
+        if box.winfo_children():
+            self._hairline(box, inner=True).pack(fill="x")
+        row = self.ttk.Frame(box, style="Row.TFrame", padding=padding)
+        row.pack(fill="x")
+        return row
+
+    def _section(self, parent, text, pady=(L, S), strong=False):
+        return self._text(parent, text, "Subheading.TLabel" if strong else "Section.TLabel", pady=pady)
 
     def _camera_panel(self):
         tab = self._panel(CAMERA, extra_details=CANNOT_DO)
+        strip = self._list_box(tab, pady=(M, 0))
+        cells = self.ttk.Frame(strip, style="Row.TFrame", padding=(M, 12))
+        cells.pack(fill="x")
+        for column, (label, value) in enumerate((("Camera", "Canon EOS R5"), ("Firmware version", "2.2.1"))):
+            cell = self.ttk.Frame(cells, style="Row.TFrame")
+            cell.grid(row=0, column=column, sticky="w", padx=(0, XL))
+            self.words.widget(self.ttk.Label, cell, text=label, style="Row.Caption.TLabel").pack(anchor="w")
+            self.words.widget(self.ttk.Label, cell, text=value, style="Row.Strong.TLabel").pack(anchor="w")
+        self._section(tab, "How to find the version")
         self._list(tab, GUIDE[CAMERA].todo, numbered=True)
         self.camera_var = self.tk.BooleanVar(value=False)
         self.words.widget(self.ttk.Checkbutton, tab, variable=self.camera_var, command=lambda: (
             self.wizard.set_camera_confirmed(self.camera_var.get()), self.refresh()),
-            text="I’ve checked the model and firmware above.").pack(anchor="w", pady=(S, 0))
-        self.returning_owner = self.ttk.Frame(tab)
-        self.update_button = self._button(self._buttons(self.returning_owner), "Update my card", self._update_path)
-        needs = self._disclosure(tab, "What will I need for setup?")
+            text="Yes, my camera is an EOS R5 with firmware 2.2.1.").pack(anchor="w", pady=(M, 0))
+        needs = self._disclosure(tab, "What will I need for setup?", pady=(L, 0))
         self._needs_box(needs, GUIDE[CAMERA].needs, "Equipment and files")
+        self._aside_note(CAMERA, "If it doesn’t match", "Stop here. The mod only works with this model and "
+                         "version. Don’t update or downgrade your camera for it.")
 
     def _cbasic_card_selector(self, parent):
         row = self.ttk.Frame(parent)
@@ -809,18 +1122,29 @@ class App:
 
     def _test_panel(self):
         tab = self._panel(TEST)
-        self._text(tab, "Check each item as you test the camera", "Subheading.TLabel")
+        head = self.ttk.Frame(tab)
+        head.pack(fill="x", pady=(M, S))
+        self.words.widget(self.ttk.Label, head, text="First test", style="Section.TLabel").pack(side="left")
+        self.test_count = self.words.widget(self.ttk.Label, head, text="", style="Section.TLabel")
+        self.test_count.pack(side="right")
+        box = self._list_box(tab)
         self.test_vars, self.test_boxes = [], []
         for i, text in enumerate(TEST_CHECKLIST):
+            row = self._list_row(box, padding=(M, 10))
             var = self.tk.BooleanVar(value=False)
-            box = self.words.widget(self.ttk.Checkbutton, tab, variable=var, text=text, command=lambda i=i, v=var: (
-                self.wizard.set_test_item(i, v.get()), self.refresh()))
-            box.pack(anchor="w", pady=(S, 0))
+            check = self.words.widget(self.ttk.Checkbutton, row, variable=var, text=text, style="Row.TCheckbutton",
+                                      command=lambda i=i, v=var: (self.wizard.set_test_item(i, v.get()), self.refresh()))
+            check.pack(anchor="w", fill="x")
             self.test_vars.append(var)
-            self.test_boxes.append(box)
-        self._text(tab, TEST_RECOVERY, "Muted.TLabel", pady=(M, 0))
-        row = self._buttons(tab, pady=(L, 0))
-        self._button(row, "Open the test report form  ↗", lambda: webbrowser.open(self.wizard.report_url()))
+            self.test_boxes.append(check)
+        note = self._aside_note(TEST, "If the camera freezes", warning=True)
+        for number, line in enumerate(("Take out the battery.", "Take out the SD card.",
+                                       "Put the battery back and turn the camera on without the card."), 1):
+            self._aside_text(note, message("{number}. {line}", number=number, line=phrase(line)))
+        report = self._aside_note(TEST, "Tell us how it went", "Your report helps other R5 owners. Never attach "
+                                  "your camera software copy or your photos.")
+        self.words.widget(self.ttk.Button, report, text="Open the report form  ↗",
+                          command=lambda: webbrowser.open(self.wizard.report_url())).pack(anchor="w", pady=(S, 0))
 
     def _full_path(self):
         self.wizard.start_full()
@@ -851,6 +1175,11 @@ class App:
         self.refresh()
         return "break"
 
+    def _goto(self, step_id):
+        """A "Change" link: jump to an earlier step."""
+        self._sidebar_clicked(step_id)
+        self._visible()[1][2].yview_moveto(0)
+
     def _side_focus(self, step_id, delta):
         path = self.wizard.path()
         if step_id in path:
@@ -872,20 +1201,29 @@ class App:
         self.utilities[key][2].yview_moveto(0)
         return "break"
 
+    def _row_colours(self, current, hover):
+        """(background, border) of a sidebar row: the current row is lifted to white with a hairline."""
+        p = self.theme.palette
+        if current:
+            return p.raised, p.border_strong
+        bg = p.hover if hover else p.surface
+        return bg, bg
+
     def _paint_tool_row(self, key):
         p, f = self.theme.palette, self.theme.fonts
-        row, bar, mark, title, _status = self.tool_rows[key]["parts"]
+        row, bar, mark, title, status = self.tool_rows[key]["parts"]
         current = key == self.utility
-        bg = p.accent_subtle if current else (p.hover if self.tool_rows[key]["hover"] else p.surface)
-        for widget in self.tool_rows[key]["parts"][2:]:
+        bg, edge = self._row_colours(current, self.tool_rows[key]["hover"])
+        for widget in (row, bar, mark, title, status):
             widget.configure(background=bg)
-        row.configure(background=bg, highlightbackground=bg)
-        bar.configure(background=p.accent if current else bg)
+        row.configure(highlightbackground=edge)
         title.configure(font=f["subheading"] if current else f["body"])
-        if current:
-            self.draw_mark(mark, INFO, bg, text="↓")
-        else:
-            self.draw_mark(mark, NEUTRAL, bg, text="↓", ring=True, colour=p.text_muted)
+        canvas, size = mark, int(mark.cget("width"))
+        canvas.delete("all")
+        colour = p.accent if current else p.text_muted
+        # A small picture frame: the screenshots tool.
+        canvas.create_rectangle(3, 5, size - 4, size - 6, outline=colour, width=1.5)
+        canvas.create_line(5, size - 8, 9, size - 12, 12, size - 9, size - 6, size - 13, fill=colour, width=1.2)
 
     def _visible(self):
         """(id, (frame, check, canvas)) of what the content area shows: a utility or the current step."""
@@ -898,25 +1236,14 @@ class App:
         row, bar, mark, title, status = self.side_rows[step_id]["parts"]
         st, info = w.status(step_id).status, STEP_BY_ID[step_id]
         current = step_id == w.current and self.utility is None
-        bg = p.accent_subtle if current else (p.hover if self.side_rows[step_id]["hover"] else p.surface)
-        for widget in (row, mark, title, status):
+        bg, edge = self._row_colours(current, self.side_rows[step_id]["hover"])
+        widgets = [row, bar, mark, title, status] + ([status.label, status.dot] if info.camera_visit else [])
+        for widget in widgets:
             widget.configure(background=bg)
-        row.configure(highlightbackground=bg)
-        bar.configure(background=p.accent if current else bg)
+        row.configure(highlightbackground=edge)
         title.configure(font=f["subheading"] if current else f["body"],
-                        foreground=p.text_disabled if st == BLOCKED else p.text)
-        card_size = GUIDE[step_id].card
-        self.words.configure(status, text=message('{status}  ·  {badge}', status=phrase(SIDEBAR_STATUS[st]),
-                                                     badge=phrase(CARD_BADGES[card_size])) if card_size else SIDEBAR_STATUS[st])
-        if st == DONE:
-            self.draw_mark(mark, SUCCESS, bg)
-        elif st == SKIPPED:
-            self.draw_mark(mark, NEUTRAL, bg, text="–")
-        elif current:
-            self.draw_mark(mark, INFO, bg, text=str(info.number))
-        else:
-            self.draw_mark(mark, NEUTRAL, bg, text=str(info.number), ring=True,
-                           colour=p.text_disabled if st == BLOCKED else p.text_muted)
+                        foreground=p.text_disabled if st == BLOCKED and not current else p.text)
+        self.draw_step_mark(mark, "current" if current and st not in (DONE, SKIPPED) else st, bg, info.number)
 
     def _next(self):
         self._hint = None
@@ -931,14 +1258,14 @@ class App:
 
     def _finish(self):
         if self.wizard.saved.mode == "update":
-            text = ("Your card has the new build and it was read back.\n\n"
-                    "Eject the card, put it in the camera and switch the camera on. If the camera freezes or "
-                    "shows an error, remove the battery, then the card, and power on without the card.")
+            text = ("Your card has the new mod, and the app checked it.\n\n"
+                    "Eject the card, put it in the camera and turn the camera on. If the camera freezes or "
+                    "shows an error, take out the battery, then the card, and turn the camera on without the card.")
         else:
             text = ("Setup is complete. Thank you for testing.\n\n"
-                    "Please send a test report with 'Open the test report form' on this step, including what "
-                    "didn't work. Next time, choose 'Update my card' in the sidebar to change features and "
-                    "copy a new build.")
+                    "Please tell us how it went with ‘Open the report form’ on this step, including anything "
+                    "that didn’t work. Next time, choose ‘Update my card’ to change your mods and put a new "
+                    "build on your card.")
         self.messagebox.showinfo(self.words.render("All done"), self.words.render(text))
 
     def _back(self):
@@ -955,18 +1282,35 @@ class App:
         if path != self._side_path:
             for info in STEPS:
                 self.side_rows[info.id]["parts"][0].pack_forget()
+            for label in self.group_labels.values():
+                label.pack_forget()
+            group = None
             for step_id in path:
+                info = STEP_BY_ID[step_id]
+                if info.group != group:
+                    group = info.group
+                    self.group_labels[group].pack(anchor="w", padx=S, pady=(M, XS))
                 self.side_rows[step_id]["parts"][0].pack(fill="x")
             self._side_path = list(path)
         for step_id in path:
             self._paint_row(step_id)
+        info = STEP_BY_ID[current]
+        done = sum(w.status(step).status in (DONE, SKIPPED) for step in path)
+        self._progress = done / len(path)
+        if w.saved.mode == "update":
+            self.words.configure(self.progress_label, text=message(
+                "Updating your card: {done} of {total} done", done=done, total=len(path)))
+        else:
+            self.words.configure(self.progress_label, text=message(
+                "Step {number} of {total}", number=info.number, total=len(STEPS)))
+        self._paint_progress()
         missing = w.one_time_done()
         if w.saved.mode == "update":
-            self.words.configure(self.mode_label, text="Path: Update my card. The one-time steps are already done.")
-            self.words.configure(self.mode_link, text="Show all nine steps")
+            self.words.configure(self.mode_label, text="Updating your card. The one-time steps are done.")
+            self.words.configure(self.mode_link, text="Show all steps")
             self.mode_link.pack(anchor="w", padx=S, pady=(XS, 0), after=self.mode_label)
         else:
-            self.words.configure(self.mode_label, text="Path: full setup. Done steps stay done when you come back.")
+            self.words.configure(self.mode_label, text="Progress saves automatically.")
             self.words.configure(self.mode_link, text="Update my card instead")
             if missing:  # the short path needs the one-time steps
                 self.mode_link.pack_forget()
@@ -984,28 +1328,28 @@ class App:
             if step_id == current and self.utility is None:
                 st = w.status(step_id)
                 if check is not None:
-                    check.set(STEP_KINDS[st.status], STEP_HEADLINES[st.status], st.message.removeprefix("Skipped: ") if st.status == SKIPPED else st.message)
+                    if st.status in STEP_HEADLINES:
+                        check.set(SUCCESS if st.status == DONE else NEUTRAL, st.message.removeprefix("Skipped: "))
+                    else:
+                        check.clear()
                 if not frame.winfo_manager():
                     frame.pack(fill="both", expand=True)
             elif frame.winfo_manager():
                 frame.pack_forget()
         if self.utility is not None:
+            self.words.configure(self.toolbar_title, text="Tools")
             self.words.configure(self.back_button, state="normal", text="Back to setup")
-            self.words.configure(self.next_button, state="disabled", text="Next")
+            self.words.configure(self.next_button, state="disabled", text="Continue")
             self.words.configure(self.nav_note, text="")
         else:
+            self.words.configure(self.toolbar_title, text=GROUPS[info.group])
             self.words.configure(self.back_button, state="normal" if path.index(current) > 0 else "disabled", text="Back")
             blockers = w.next_blockers()
             self.words.configure(self.next_button, state="disabled" if blockers else "normal",
-                                       text="Finish" if w.is_last() else "Continue" if current == ROM else "Next")
+                                 text="Finish" if w.is_last() else "Continue")
             self.words.configure(self.nav_note, text=self._hint or (blockers[0] if blockers else ""),
-                                    style="Hint.Caption.TLabel" if self._hint else "Caption.TLabel")
+                                 style="Hint.Caption.TLabel" if self._hint else "Caption.TLabel")
         self.camera_var.set(w.saved.camera_confirmed)
-        self.update_button.configure(state="disabled" if missing else "normal")
-        if missing:
-            self.returning_owner.pack_forget()
-        else:
-            self.returning_owner.pack(fill="x")
         self.bootdisk_var.set(w.saved.bootdisk in ("confirmed", "verified"))
         self.bootdisk_box.configure(state="normal" if not self._card_busy() and (self.bootdisk_ack.get() or
                                    self.bootdisk_var.get()) else "disabled")
@@ -1013,6 +1357,9 @@ class App:
         for i, (var, box) in enumerate(zip(self.test_vars, self.test_boxes)):
             var.set(i in w.saved.test_checked)
             box.configure(state="disabled" if test_blocked else "normal")
+        self.words.configure(self.test_count, text=message("{checked} of {total}", checked=len(w.saved.test_checked),
+                                                           total=len(TEST_CHECKLIST)))
+        self._refresh_welcome()
 
     def _bind_scrolling(self):
         """Wheel and trackpad scrolling for the current step (not for logs or drop-downs)."""
@@ -1181,101 +1528,242 @@ class App:
         self.panels[ROM][2].yview_moveto(0)
 
     def _features_tab(self):
+        """One tick-list: each feature set with its extras indented under it. Ticking a feature set, or one
+        of its extras, unticks the other set (the builder makes one or the other)."""
         tab = self._panel(FEATURES)
-        self._text(tab, "Choose one feature set", "Subheading.TLabel")
-        self.profile_var = self.tk.StringVar(value=self.state.profile)
-        self.profile_cards = {}
-        for view in self.state.profile_views():
-            box = self._card(tab, pady=(M if not self.profile_cards else S, 0))
-            self.words.widget(self.ttk.Radiobutton, box, text=view.label, value=view.id, variable=self.profile_var,
-                                 style="Strong.TRadiobutton", command=self._profile_changed).pack(anchor="w")
-            indent = self.ttk.Frame(box, padding=(26, 0, 0, 0))
-            indent.pack(fill="x")
-            self._text(indent, view.description, pady=(XS, 0), inset=CARD_INSET + 26)
-            evidence = self._disclosure(indent, "What has been tested?")
-            self._text(evidence, message(
-                "{status_label}. {status_text}",
-                status_label=phrase(view.status_label), status_text=phrase(view.status_text)), "Caption.TLabel", inset=CARD_INSET + 26)
-            self.profile_cards[view.id] = box
+        ttk, tk, s = self.ttk, self.tk, self.state
+        manifest = s.manifest
+        box = self._list_box(tab, pady=(M, 0))
+        self.profile_rows, self.option_widgets, self.input_widgets = {}, {}, {}
+        self._last_choice = {}
+        owned = {pid: [oid for oid in OPTION_ORDER + tuple(manifest.options) if oid in manifest.options
+                       and pid in manifest.options[oid].profiles] for pid in manifest.profiles}
+        indent = 26
+        for view in sorted(s.profile_views(), key=lambda v: -len(owned[v.id])):
+            label, description = PROFILE_TEXT.get(view.id, (view.label, view.description))
+            row = self._list_row(box, padding=(M, 14))
+            head = ttk.Frame(row, style="Row.TFrame")
+            head.pack(fill="x")
+            var = tk.BooleanVar(value=False)
+            self.words.widget(ttk.Checkbutton, head, text=label, variable=var, style="Row.Strong.TCheckbutton",
+                              command=lambda pid=view.id: self._tick_profile(pid)).pack(side="left")
+            tested = manifest.profiles[view.id].status == "private-lab-verified"
+            self.words.widget(ttk.Label, head, text=STATUS_SHORT.get(manifest.profiles[view.id].status, view.status_label),
+                              style="Row.Caption.TLabel" if tested else "Row.Warning.Caption.TLabel").pack(side="right")
+            self.wrap(self.words.widget(ttk.Label, row, text=description, style="Row.Caption.TLabel", justify="left"),
+                      CARD_INSET + indent).pack(anchor="w", padx=(indent, 0))
+            for oid in dict.fromkeys(owned[view.id]):
+                option = manifest.options[oid]
+                o_label, _o_text = OPTION_TEXT.get(oid, (option.label, option.description))
+                o_row = ttk.Frame(row, style="Row.TFrame")
+                o_row.pack(fill="x", padx=(indent, 0), pady=(S, 0))
+                o_var = tk.BooleanVar(value=False)
+                o_check = self.words.widget(ttk.Checkbutton, o_row, text=o_label, variable=o_var, style="Row.TCheckbutton",
+                                            command=lambda oid=oid: self._tick_option(oid))
+                o_check.pack(side="left")
+                choices = [c for c in option.choices if c.value != option.default]
+                combo = None
+                if len(choices) > 1:
+                    combo = ttk.Combobox(o_row, state="readonly", width=8)
+                    combo.pack(side="left", padx=(S, 0))
+                    combo.bind("<<ComboboxSelected>>", lambda _e, oid=oid: self._choose_option(oid))
+                o_status = self.words.widget(ttk.Label, o_row, text="", style="Row.Caption.TLabel")
+                o_status.pack(side="right")
+                self.option_widgets[oid] = (o_check, o_var, combo, o_status, choices)
+            for input_id, policy in manifest.profiles[view.id].inputs:
+                if policy != "required":
+                    continue
+                spec = manifest.inputs[input_id]
+                i_row = ttk.Frame(row, style="Row.TFrame")
+                self.words.widget(ttk.Label, i_row, text=spec.label, style="Row.TLabel").pack(anchor="w")
+                field = ttk.Frame(i_row, style="Row.TFrame")
+                field.pack(fill="x", pady=(XS, 0))
+                i_var = tk.StringVar()
+                ttk.Entry(field, textvariable=i_var, state="readonly", style="Mono.TEntry", width=12,
+                          font=self.theme.fonts["mono"]).pack(side="left", fill="x", expand=True)
+                button = self.words.widget(ttk.Button, field, text="Choose…", command=lambda i=input_id: self._pick_wav(i))
+                button.pack(side="left", padx=(S, 0))
+                status = StatusLine(self, i_row, pady=(XS, 0), row=True, inset=CARD_INSET + indent)
+                self.input_widgets[input_id] = (i_var, button, status, i_row)
+            self.profile_rows[view.id] = (var, row)
+        self.wav_note = self._text(tab, "Sound files must be WAV, 48 kHz, mono, 16-bit PCM. They are used "
+                                   "exactly as they are.", "Caption.TLabel", pady=(S, 0))
 
-        # Options and WAV inputs that the chosen profile doesn't use are hidden, not greyed out.
-        self.option_widgets = {}
-        for view in self.state.option_views():
-            slot = Slot(self.ttk, tab, pady=(L, 0))
-            box = self._card(slot.frame, view.label, pady=(0, 0))
-            self._text(box, view.description, pady=(0, 0), inset=CARD_INSET)
-            var = self.tk.StringVar()
-            combo = self.ttk.Combobox(box, textvariable=var, state="readonly", width=40,
-                                      values=[c.label for c in view.choices])
-            combo.pack(anchor="w", fill="x", pady=(S, 0))
-            combo.bind("<<ComboboxSelected>>", lambda _e, oid=view.id: self._option_changed(oid))
-            reason = self._text(box, "", "Caption.TLabel", inset=CARD_INSET)
-            self.option_widgets[view.id] = (combo, var, reason, slot, box)
-            slot.hide(box)  # refresh() shows it with the slot's spacing when the profile uses it
+    def _features_edited(self):
+        self._new_output()
+        self.wizard.features_changed()
+        self.refresh()
 
-        self.input_widgets = {}
-        for i, view in enumerate(self.state.input_views()):
-            slot = Slot(self.ttk, tab, pady=(L if i == 0 else S, 0))
-            box = self._card(slot.frame, view.label, pady=(0, 0))
-            var = self.tk.StringVar()
-            (button,) = self._field(box, None, var, [("Choose WAV…", lambda i=view.id: self._pick_wav(i))],
-                                    pady=(S, 0))
-            status = StatusLine(self, box)
-            self.input_widgets[view.id] = (var, button, status, slot, box)
-            slot.hide(box)
-        self.wav_note_slot = Slot(self.ttk, tab, pady=(S, 0))
-        self.wav_note = self.words.widget(self.ttk.Label, self.wav_note_slot.frame, style="Caption.TLabel", justify="left", text=(
-            "WAV files must be 48 kHz, mono, 16-bit PCM (see docs/usage.md for an ffmpeg command). "
-            "They are embedded unchanged; nothing is trimmed or normalised."))
-        self.wrap(self.wav_note)
-
-    def _toolchain_tab(self):
-        tab = self._panel(TOOLCHAIN)
-        self.tc_status = StatusLine(self, tab)
-        self.tc_install = self.ttk.Frame(tab)
-        included = bundle.included_toolchain()
-        if included:
-            self._text(self.tc_install, "If the included compiler fails its check, reinstall the complete app "
-                       "or choose the bin folder of another GNU Arm 15.2.1 installation.")
+    def _tick_profile(self, profile_id):
+        var = self.profile_rows[profile_id][0]
+        if var.get():
+            self.wizard.saved.no_mods = False
+            if self.state.profile != profile_id:
+                self.state.set_profile(profile_id)
         else:
-            self._text(self.tc_install, "The Assistant checks for the compiler when it opens. If it’s already verified, "
-                       "continue to the build. Otherwise install the matching compiler, then select its bin folder.")
-            self.words.widget(self.ttk.Button, self.tc_install, text="Open the xPack releases page  ↗", style="Link.TButton", cursor="hand2",
-                            command=lambda: webbrowser.open(checks.TOOLCHAIN_RELEASES_URL)).pack(anchor="w", pady=(S, 0))
-        self.tc_var = self.tk.StringVar()
-        self.tc_fields = self.ttk.Frame(tab)
-        self.tc_fields.pack(fill="x")
-        self._field(self.tc_fields, "Compiler’s bin folder", self.tc_var, [
-            ("Choose bin folder…", self._pick_toolchain),
-            ("Use included compiler" if included else "Detect again", lambda: self._detect_toolchain(explicit=True))])
+            self.wizard.saved.no_mods = True
+        self._features_edited()
+
+    def _preferred_choice(self, option_id):
+        """The choice a ticked extra starts with: the one used last, else a tested one, else the first."""
+        _check, _var, _combo, _status, choices = self.option_widgets[option_id]
+        last = self._last_choice.get(option_id)
+        if last in (c.value for c in choices):
+            return last
+        return next((c.value for c in choices if c.status == "private-lab-verified"), choices[0].value)
+
+    def _tick_option(self, option_id):
+        _check, var, _combo, _status, _choices = self.option_widgets[option_id]
+        option = self.state.manifest.options[option_id]
+        if var.get():
+            if self.state.profile not in option.profiles:
+                self.state.set_profile(option.profiles[0])
+            self.wizard.saved.no_mods = False
+            value = self._preferred_choice(option_id)
+        else:
+            value = option.default
+        self._set_option(option_id, value)
+
+    def _choose_option(self, option_id):
+        _check, _var, combo, _status, choices = self.option_widgets[option_id]
+        value = choices[combo.current()].value
+        self._last_choice[option_id] = value
+        self._set_option(option_id, value)
+
+    def _set_option(self, option_id, value):
+        try:
+            self.state.set_option(option_id, value)
+        except ValueError as exc:
+            self.messagebox.showerror(self.words.render("Option not available"), self.words.render(error_text(exc)))
+        if value != self.state.manifest.options[option_id].default:
+            self._last_choice[option_id] = value
+        self._features_edited()
+
+    def _refresh_features(self):
+        s, none, manifest = self.state, self.wizard.saved.no_mods, self.state.manifest
+        for profile_id, (var, _row) in self.profile_rows.items():
+            var.set(profile_id == s.profile and not none)
+        for option_id, (check, var, combo, status, choices) in self.option_widgets.items():
+            option = manifest.options[option_id]
+            on = not none and s.profile in option.profiles and s.options[option_id] != option.default
+            var.set(on)
+            shown = s.options[option_id] if on else self._preferred_choice(option_id)
+            choice = next(c for c in choices if c.value == shown)
+            if combo is not None:
+                combo.configure(values=[self.words.render(CHOICE_TEXT.get(c.value, c.label)) for c in choices],
+                                state="readonly" if on else "disabled")
+                combo.current(choices.index(choice))
+            tested = choice.status == "private-lab-verified"
+            self.words.configure(status, text=STATUS_SHORT.get(choice.status, ""),
+                                 style="Row.Caption.TLabel" if tested else "Row.Warning.Caption.TLabel")
+        any_wav = False
+        for view in s.input_views():
+            var, button, status, row = self.input_widgets[view.id]
+            shown = view.enabled and not none
+            if shown and not row.winfo_manager():
+                row.pack(fill="x", padx=(26, 0), pady=(M, 0))
+            elif not shown and row.winfo_manager():
+                row.pack_forget()
+            any_wav = any_wav or shown
+            var.set(str(view.path or ""))
+            if shown:
+                status.show_check(view.check)
+        if any_wav:
+            self.wav_note.pack(anchor="w", fill="x", pady=(S, 0))
+        else:
+            self.wav_note.pack_forget()
 
     def _build_tab(self):
         tab = self._panel(BUILD)
+        ttk = self.ttk
+        head = ttk.Frame(tab)
+        head.pack(fill="x", pady=(M, S))
+        self.words.widget(ttk.Label, head, text="In your mod", style="Section.TLabel").pack(side="left")
+        self.words.widget(ttk.Button, head, text="Change", style="Link.TButton", cursor="hand2",
+                          command=lambda: self._goto(FEATURES)).pack(side="right")
+        self.mod_list = self._list_box(tab)
+        self._mod_rows = None
+
+        # The compiler is checked by itself; it only takes space here when it needs the person.
+        self.tc_slot = Slot(ttk, tab, pady=(L, 0))
+        self.tc_frame = ttk.Frame(self.tc_slot.frame)
+        self._text(self.tc_frame, "Compiler", "Section.TLabel", pady=(0, 0))
+        self.tc_status = StatusLine(self, self.tc_frame)
+        self.tc_install = ttk.Frame(self.tc_frame)
+        included = bundle.included_toolchain()
+        if included:
+            self._text(self.tc_install, "The compiler included with the app didn’t pass its check. Install the "
+                       "app again, or choose the bin folder of another GNU Arm 15.2.1 installation.")
+        else:
+            self._text(self.tc_install, "The app needs the free GNU Arm 15.2.1 compiler. Download it, unpack it "
+                       "anywhere (for example a ‘tools’ folder in your home folder), then choose its bin folder.")
+            self.words.widget(ttk.Button, self.tc_install, text="Open the download page  ↗", style="Link.TButton",
+                              cursor="hand2", command=lambda: webbrowser.open(checks.TOOLCHAIN_RELEASES_URL)).pack(
+                anchor="w", pady=(S, 0))
+        self.tc_var = self.tk.StringVar()
+        self.tc_fields = ttk.Frame(self.tc_frame)
+        self.tc_fields.pack(fill="x")
+        self._field(self.tc_fields, "Compiler’s bin folder", self.tc_var, [
+            ("Choose bin folder…", self._pick_toolchain),
+            ("Use included compiler" if included else "Look again", lambda: self._detect_toolchain(explicit=True))])
+
         self.out_var = self.tk.StringVar()
         self.blockers = Callout(self, tab)
         row = self._buttons(tab, pady=(L, 0))
         self.build_button = self._button(row, "Build my mod", self._build, primary=True)
         self.build_busy = Busy(self, tab)
         self.result = Callout(self, tab)
-        destination = self._disclosure(tab, "Build folder")
-        self._field(destination, "Save the next build in", self.out_var, [("Change…", self._pick_output)])
-        self.memory_slot = Slot(self.ttk, tab, pady=(M, 0))
-        self.memory = self.ttk.Frame(self.memory_slot.frame)
-        self.words.widget(self.ttk.Label, self.memory, text="Canon memory left after this build", style="Caption.TLabel").pack(anchor="w")
-        self.gauge = self.ttk.Progressbar(self.memory, maximum=100, style="Accent.Horizontal.TProgressbar")
-        self.gauge.pack(fill="x", pady=(XS, 0))
-        buttons = self._buttons(tab)
-        self.open_out = self._button(buttons, "Open output folder", lambda: open_path(self.summary.output_dir),
-                                     state="disabled")
-        self.open_contents = self._button(buttons, "Open 'what's in this build'",
-                                          lambda: open_path(self.summary.output_dir / runner.CONTENTS_NAME),
-                                          state="disabled")
-        self.log_toggle = self.words.widget(self.ttk.Button, tab, text="▸  Build log", style="Toggle.TButton", cursor="hand2",
-                                          command=lambda: self._show_log(not self.log_box.winfo_manager()))
+        self.log_toggle = self.words.widget(ttk.Button, tab, text="▸  Build log", style="Toggle.TButton", cursor="hand2",
+                                            command=lambda: self._show_log(not self.log_box.winfo_manager()))
         self.log_toggle.pack(anchor="w", pady=(L, 0))
-        self.log_slot = Slot(self.ttk, tab, fill="both", pady=(XS, 0))
+        self.log_slot = Slot(ttk, tab, fill="both", pady=(XS, 0))
         self.log, self.log_box = self._textbox(self.log_slot.frame, height=10, pady=(0, 0))
         self.log_box.pack_forget()
+        destination = self._disclosure(tab, "Build folder")
+        self._field(destination, "Save the next build in", self.out_var, [("Change…", self._pick_output)])
+
+        note = self._aside_note(BUILD, "Your build")
+        self.build_tech = self._aside_text(note, "Nothing built yet.")
+        self.memory_slot = Slot(ttk, note, pady=(S, 0))
+        self.memory = ttk.Frame(self.memory_slot.frame)
+        self._aside_text(self.memory, "Canon memory left after this build", pady=(0, 0))
+        self.gauge = ttk.Progressbar(self.memory, maximum=100, style="Accent.Horizontal.TProgressbar")
+        self.gauge.pack(fill="x", pady=(XS, 0))
+        self.open_out = self._aside_link(note, "Show the build folder", lambda: open_path(self.summary.output_dir))
+        self.open_contents = self._aside_link(note, "What’s in this build",
+                                              lambda: open_path(self.summary.output_dir / runner.CONTENTS_NAME))
+        for link in (self.open_out, self.open_contents):
+            link.configure(state="disabled")
+
+    def _refresh_mod_list(self):
+        """The "In your mod" rows: what the next build contains, in the picker's words."""
+        s, manifest = self.state, self.state.manifest
+        rows = []
+        if self.wizard.saved.no_mods:
+            rows.append(("Nothing chosen yet", ""))
+        else:
+            rows.append((PROFILE_TEXT.get(s.profile, (manifest.profiles[s.profile].label,))[0], "On"))
+            for option_id in self.option_widgets:
+                option = manifest.options[option_id]
+                if s.profile in option.profiles and s.options[option_id] != option.default:
+                    choice = next(c for c in option.choices if c.value == s.options[option_id])
+                    rows.append((OPTION_TEXT.get(option_id, (option.label,))[0], CHOICE_TEXT.get(choice.value, choice.label)))
+            for view in s.input_views():
+                if view.enabled:
+                    rows.append((view.label, view.path.name if view.path else "Not chosen yet"))
+        key = (tuple(rows), self.words.language)
+        if key == self._mod_rows:
+            return
+        self._mod_rows = key
+        for child in self.mod_list.winfo_children():
+            for widget in (child, *child.winfo_children()):
+                self.words.labels.pop(widget, None)
+            child.destroy()
+        for name, value in rows:
+            row = self._list_row(self.mod_list, padding=(M, 10))
+            self.words.widget(self.ttk.Label, row, text=name, style="Row.Muted.TLabel").pack(side="left")
+            if value:
+                self.words.widget(self.ttk.Label, row, text=value, style="Row.Strong.TLabel").pack(side="right")
 
     def _show_log(self, show: bool):
         """The build log is folded away; it opens on request and when a build fails."""
@@ -1285,55 +1773,68 @@ class App:
             self.log_slot.hide(self.log_box)
         self.words.configure(self.log_toggle, text="▾  Build log" if show else "▸  Build log")
 
-    def _card_tab(self):
-        tab = self._panel(COPY)
-        self._text(tab, "Select the card’s top folder if it isn’t already shown.")
-        self._text(tab, "Any existing autoexec.bin is backed up to the build folder on this computer first; nothing "
-                        "on the card is deleted and the card is never formatted.", "Muted.TLabel")
+    def _card_panel(self):
+        """Get the photo card ready (boot markers) and put the mod on it: one step, two parts."""
+        tab = self._panel(CARD, extra_details=EXPLAIN)
+        ttk = self.ttk
+        self._section(tab, "Before you start", pady=(M, S))
+        self._list(tab, GUIDE[CARD].todo[:3], numbered=True)
+
+        self._section(tab, "1.  Get the card ready", pady=(XL, S), strong=True)
+        self.prep_done_slot = Slot(ttk, tab)
+        self.prep_done = ttk.Frame(self.prep_done_slot.frame)
+        self.prep_done_line = StatusLine(self, self.prep_done, pady=(0, 0))
+        self.words.widget(ttk.Button, self.prep_done, text="Get another card ready", style="Link.TButton",
+                          cursor="hand2", command=lambda: (self.wizard.set_card_prepared(None), self.refresh())).pack(
+            anchor="w", pady=(XS, 0))
+        self.prep_area_slot = Slot(ttk, tab)
+        area = self.prep_area = ttk.Frame(self.prep_area_slot.frame)
+        self._text(area, "SD card", "Caption.TLabel", pady=(0, XS))
+        row = ttk.Frame(area)
+        row.pack(fill="x")
+        self.prep_find = self.words.widget(ttk.Button, row, text="Look for cards", command=self._prep_find)
+        self.prep_find.pack(side="left")
+        self.prep_choice = self.tk.StringVar()
+        self.prep_combo = ttk.Combobox(row, textvariable=self.prep_choice, state="disabled", width=40)
+        self.prep_combo.pack(side="left", padx=(S, 0), fill="x", expand=True)
+        self.prep_combo.bind("<<ComboboxSelected>>", lambda _e: self._select_card(self.prep_combo))
+        self.prep_details = self._text(area, "", "Muted.TLabel", full=True)
+        buttons = self._buttons(area)
+        self.prep_button = self._button(buttons, "Get this card ready", lambda: self._prep_run("mark"), primary=True)
+        self.prep_busy = Busy(self, area)
+        self.prep_blockers = self._text(area, "", "Caption.TLabel", full=True)
+        self.words.widget(ttk.Button, area, text="My card is already ready", style="Link.TButton", cursor="hand2",
+                          command=lambda: (self.wizard.set_card_prepared("elsewhere"), self.refresh())).pack(
+            anchor="w", pady=(M, 0))
+        self.prep_title = Callout(self, tab)
+        self.prep_log_slot = Slot(ttk, tab, pady=(S, 0))
+        self.prep_log, self.prep_log_box = self._textbox(self.prep_log_slot.frame, height=8, pady=(0, 0))
+        self.prep_log_box.pack_forget()
+
+        self._section(tab, "2.  Put the mod on the card", pady=(XL, S), strong=True)
+        self.copy_hint = self._text(tab, "", "Caption.TLabel", pady=(0, 0))
         self.card_var = self.tk.StringVar()
-        self._field(tab, "Card folder", self.card_var, [("Choose card folder…", self._pick_card)])
+        self._field(tab, "Card folder", self.card_var, [("Choose card folder…", self._pick_card)], pady=(S, 0))
         self.card_report = Callout(self, tab)
         self.card_confirm = self.tk.BooleanVar(value=False)
-        self.card_confirm_slot = Slot(self.ttk, tab, pady=(M, 0))  # shown only when there are warnings
-        self.card_confirm_box = self.words.widget(self.ttk.Checkbutton,
+        self.card_confirm_slot = Slot(ttk, tab, pady=(M, 0))  # shown only when there are warnings
+        self.card_confirm_box = self.words.widget(ttk.Checkbutton,
             self.card_confirm_slot.frame, variable=self.card_confirm, command=self.refresh,
-            text="I have checked the warnings above and this really is my prepared camera card.")
+            text="I have checked the warnings above and this really is my camera card.")
         row = self._buttons(tab)
-        self.copy_button = self._button(row, "Copy mod to this card", self._copy, primary=True)
+        self.copy_button = self._button(row, "Put the mod on the card", self._copy, primary=True)
         self.copy_busy = Busy(self, tab)
         self.copy_result = Callout(self, tab)
 
-    def _prep_tab(self):
-        tab = self._panel(BOOTCARD, extra_details=EXPLAIN)
-        Callout(self, tab, pady=(S, 0)).set(
-            WARNING, "Use a shooting card formatted in the camera", FORMAT_WARNING)
-        self._text(tab, "SD card", "Caption.TLabel", pady=(L, XS))
-        row = self.ttk.Frame(tab)
-        row.pack(fill="x")
-        self.prep_find = self.words.widget(self.ttk.Button, row, text="Find SD cards", command=self._prep_find)
-        self.prep_find.pack(side="left")
-        self.prep_choice = self.tk.StringVar()
-        self.prep_combo = self.ttk.Combobox(row, textvariable=self.prep_choice, state="disabled", width=40)
-        self.prep_combo.pack(side="left", padx=(S, 0), fill="x", expand=True)
-        self.prep_combo.bind("<<ComboboxSelected>>", lambda _e: self._select_card(self.prep_combo))
-        self.prep_details = self._text(tab, "", "Muted.TLabel", full=True)
-        buttons = self._buttons(tab)
-        self.prep_button = self._button(buttons, "Prepare card", lambda: self._prep_run("mark"), primary=True)
-        self.prep_busy = Busy(self, tab)
-        self.prep_blockers = self._text(tab, "", "Caption.TLabel", full=True)
-        self.prep_title = Callout(self, tab)
-        self.prep_log_slot = Slot(self.ttk, tab, pady=(S, 0))
-        self.prep_log, self.prep_log_box = self._textbox(self.prep_log_slot.frame, height=8, pady=(0, 0))
-        self.prep_log_box.pack_forget()
-        undo = self._disclosure(tab, "Restore a card backup")
-        self._text(undo, "Puts back the boot sectors from a backup, with the same read, backup and confirmation "
-                         "as Prepare.", "Caption.TLabel", pady=(0, 0), inset=CARD_INSET)
-        buttons = self._buttons(undo, pady=(S, 0))
-        self.prep_undo = self._button(buttons, "Undo (restore the latest backup)", lambda: self._prep_run("undo"))
-        self.prep_restore = self._button(buttons, "Restore from a chosen backup…", lambda: self._prep_run("restore"))
-        row = self._buttons(tab, pady=(L, 0))
-        self._button(row, "My card is already prepared (skip this step)",
-                     lambda: (self.wizard.set_card_prepared("elsewhere"), self.refresh()))
+        undo = self._aside_note(CARD, "You can undo this", "The app saves a backup of the card’s start-up area "
+                                "each time it gets a card ready.")
+        self.prep_undo = self._aside_link(undo, "Undo the last change", lambda: self._prep_run("undo"))
+        self.prep_restore = self._aside_link(undo, "Restore from a backup…", lambda: self._prep_run("restore"))
+        self._aside_note(CARD, "Formatting the card", "Format only in the camera, after you copy your photos. "
+                         "Formatting erases the card and removes what lets it start the mod: get it ready again "
+                         "afterwards.")
+        self._aside_note(CARD, "Already has the mod?", "Choose the same card. Only the mod is updated; your "
+                         "photos stay on the card.")
 
     def _card_busy(self) -> bool:
         return bool(self.cbasic_busy or self.prep.busy or self.prep.session is not None or self.copying)
@@ -1994,52 +2495,40 @@ class App:
         self.words.configure(self.rom_result_title, text="Firmware copy verified" if check.status == OK else
                                         "Choose another firmware copy" if check.status == FAILED else
                                         "Checking your firmware copy…")
-        self.profile_var.set(s.profile)
-        for profile_id, box in self.profile_cards.items():
-            box.configure(style="Selected.Card.TFrame" if profile_id == s.profile else "Card.TFrame")
-        for view in s.option_views():
-            combo, var, reason, slot, box = self.option_widgets[view.id]
-            (slot.show if view.enabled else slot.hide)(box)
-            combo.configure(state="readonly" if view.enabled else "disabled")
-            choice = self._show_option(view)
-            if not view.enabled:
-                self.words.configure(reason, text=view.reason)
-            elif choice.status_label:
-                self.words.configure(reason, text=message(
-                    "Status: {status_label}. {status_text}",
-                    status_label=phrase(choice.status_label), status_text=phrase(choice.status_text)))
-            else:
-                self.words.configure(reason, text="Off. With both record cues off, no indicator code, hook or memory is added.")
-        any_wav = False
-        for view in s.input_views():
-            var, button, status, slot, box = self.input_widgets[view.id]
-            (slot.show if view.enabled else slot.hide)(box)
-            any_wav = any_wav or view.enabled
-            var.set(str(view.path or ""))
-            button.configure(state="normal" if view.enabled else "disabled")
-            if view.enabled:
-                status.show_check(view.check)
-            else:
-                status.set(NEUTRAL, view.reason)
-        (self.wav_note_slot.show if any_wav else self.wav_note_slot.hide)(self.wav_note)
+        self._refresh_features()
+        self._refresh_mod_list()
         self.tc_var.set(str(s.toolchain_path or ""))
-        if s.toolchain_check().status in (OK, CHECKING) or self._detecting:
+        compiler = s.toolchain_check().status
+        if compiler in (OK, CHECKING) or self._detecting:
             self.tc_install.pack_forget()
         else:
             self.tc_install.pack(fill="x", before=self.tc_fields)
         if not self._detecting:
             self.tc_status.show_check(s.toolchain_check())
+        (self.tc_slot.hide if compiler in (OK, CHECKING) and not self._detecting else self.tc_slot.show)(self.tc_frame)
         self.out_var.set(str(s.output_dir or ""))
         blockers = s.blockers()
-        if blockers:
+        if blockers and not s.building:
             self.blockers.set(NEUTRAL, "Before you can build:", bullets(blockers))
         else:
-            self.blockers.set(SUCCESS, "Ready to build.")
+            self.blockers.clear()
         self.build_button.configure(state="disabled" if blockers else "normal")
+        self.words.configure(self.build_button, text="Build again" if self.wizard.status(BUILD).status == DONE
+                             else "Build my mod")
         self.build_busy.set("Building... this usually takes under a minute." if s.building else None)
+        prepared = self.wizard.saved.card_prepared is not None
+        if prepared:
+            self.prep_area_slot.hide(self.prep_area)
+            self.prep_done_line.set(SUCCESS, "This card is ready for the mod." if self.wizard.saved.card_prepared ==
+                                    "prepared" else "You said this card is already ready.")
+            self.prep_done_slot.show(self.prep_done)
+        else:
+            self.prep_done_slot.hide(self.prep_done)
+            self.prep_area_slot.show(self.prep_area)
+        self.words.configure(self.copy_hint, text="" if prepared else "First get the card ready above.")
         ready_to_copy = self.summary is not None and self.card_info is not None and not self.card_info.errors \
             and (not self.card_info.warnings or self.card_confirm.get()) and not s.building and not self.copying \
-            and not self.prep.blocks_copy and not self.cbasic_busy
+            and not self.prep.blocks_copy and not self.cbasic_busy and prepared
         if self.card_info:
             self.copy_button.pack(side="left")
         else:
@@ -2087,24 +2576,6 @@ class App:
         if path:
             self.state.set_rom(Path(path))
             self._rom_page("file")
-
-    def _profile_changed(self):
-        self.state.set_profile(self.profile_var.get())
-        self._new_output()
-        self.wizard.features_changed()
-        self.refresh()
-
-    def _option_changed(self, option_id):
-        combo, var = self.option_widgets[option_id][:2]
-        view = next(v for v in self.state.option_views() if v.id == option_id)
-        value = view.choices[combo.current()].value
-        try:
-            self.state.set_option(option_id, value)
-        except ValueError as exc:
-            self.messagebox.showerror(self.words.render("Option not available"), self.words.render(error_text(exc)))
-        self._new_output()
-        self.wizard.features_changed()
-        self.refresh()
 
     def _new_output(self):
         """A fresh, selection-named folder in the same parent (the builder needs a new folder each time)."""
@@ -2214,11 +2685,13 @@ class App:
         matches = summary.sha256_matches_build_json
         match = "matches build.json" if matches else "DOES NOT MATCH build.json"
         self.result.set(SUCCESS if matches else DANGER,
-                        "Built and verified" if matches else "Built, but autoexec.bin DOES NOT MATCH build.json",
-                        message(
-                            "Built: {autoexec}\nSHA-256 {sha256} ({match})\n{memory}\nWhat's in this build: {contents}",
-                            autoexec=summary.autoexec, sha256=summary.sha256, match=phrase(match),
-                            memory=phrase(runner.memory_line(summary)), contents=contents), mono=True)
+                        "Your mod is ready" if matches else "Built, but autoexec.bin DOES NOT MATCH build.json",
+                        "Built and double-checked on this computer. Nothing was uploaded." if matches else
+                        "Build again. If this happens again, please report it.")
+        self.words.configure(self.build_tech, text=message(
+            "File: {autoexec}\nSHA-256: {sha256} ({match})\n{memory}\nWhat’s in this build: {contents}",
+            autoexec=summary.autoexec.name, sha256=summary.sha256, match=phrase(match),
+            memory=phrase(runner.memory_line(summary)), contents=contents.name))
         self.gauge.configure(value=100 * summary.remaining_heap / summary.heap_pool)
         self.memory_slot.show(self.memory)
         self.open_out.configure(state="normal")
@@ -2226,8 +2699,9 @@ class App:
         self._append_log(runner.contents_text(summary, self.state.manifest))
 
     def _offer_prepared_card(self):
-        """On the Copy step, choose the card from step 7 for the person if it is mounted and nothing is chosen."""
-        if self.utility is not None or self.wizard.current != COPY or self.card_var.get() or self._card_busy():
+        """Once the card is ready, choose its folder for the copy if it is mounted and nothing is chosen."""
+        if self.utility is not None or self.wizard.current != CARD or self.card_var.get() or self._card_busy() \
+                or self.wizard.saved.card_prepared is None:
             return
         mount = self.prep.selected.mount_point if self.prep.selected else None
         if mount and Path(mount).is_dir():
@@ -2266,13 +2740,13 @@ class App:
             "Warning: {reason}",
             reason=phrase(w)) for w in info.warnings]
         if self.summary is None:
-            lines.append("Build autoexec.bin first (step 6).")
+            lines.append("Build your mod first (step 5).")
         if info.errors:
             kind, headline = DANGER, "This folder is refused"
         elif info.warnings:
             kind, headline = WARNING, "Check the warnings before you copy"
         else:
-            kind, headline = NEUTRAL, "Card folder checked"
+            kind, headline = NEUTRAL, "Card checked"
         self.card_report.set(kind, headline, joined("\n", lines))
         self.refresh()
 
@@ -2280,9 +2754,10 @@ class App:
         summary, info = self.summary, self.card_info
         backups = summary.output_dir / "card-backup"
         if not self.messagebox.askokcancel(
-            self.words.render("Copy to card"),
+            self.words.render("Put the mod on the card"),
             self.words.render(message(
-                "Copy autoexec.bin to {root}?\n\nAny existing autoexec.bin is backed up to {backups} first.",
+                "Put the mod on {root}?\n\nYour photos and videos stay on the card. If it already has the mod, "
+                "the old copy is saved to {backups} first.",
                 root=info.root, backups=backups)),
         ):
             return
@@ -2300,7 +2775,8 @@ class App:
             elif isinstance(result, Exception):
                 self.copy_result.set(DANGER, "Copy failed unexpectedly", error_text(result))
             else:
-                self.copy_result.set(SUCCESS, "Copy verified. Eject the card before removing it.", joined("\n", result.messages))
+                self.copy_result.set(SUCCESS, "The mod is on the card and was checked. Eject the card before you "
+                                              "take it out.", joined("\n", result.messages))
                 try:
                     self.wizard.set_copied(result.sha256)
                 except ValueError:
@@ -2425,7 +2901,7 @@ def main() -> int:
             file=sys.stderr,
         )
         return 1
-    app = App(tk, ttk, filedialog, messagebox, tkfont)
+    app = App(tk, ttk, filedialog, messagebox, tkfont, welcome=True)
     app.root.mainloop()
     return 0
 
@@ -2498,7 +2974,7 @@ def self_test() -> int:
                             done(result)
                         verified = app.state.toolchain_check()
                         check(app.state.toolchain_path == included and verified.status == OK,
-                              f"Step 5 accepts the included compiler ({verified.message})")
+                              f"the build step accepts the included compiler ({verified.message})")
                         if appearance == "light":
                             _compiler_smoke(app.state.toolchain_path, Path(tmp))
                             check(True, "included compiler compiles, assembles, links and converts a standalone program")
