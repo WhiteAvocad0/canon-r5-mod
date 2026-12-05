@@ -84,6 +84,9 @@ XS, S, M, L, XL = (SPACE[k] for k in ("xs", "s", "m", "l", "xl"))
 CARD_INSET = 2 * M + 2  # a card's padding and border, for the width of the text inside it
 ASIDE_GAP = 48           # between the step's column and its side notes
 
+# The builds the mod picker chooses between: XPan (with or without extras), the extras on their own,
+# and custom sounds (a separate build).
+XPAN, EXTRAS, CUSTOM_SOUNDS = "xpan-crop", "extras", "shutter-feedback"
 # The mod picker's own words. features.json keeps the builder's technical labels for the command line.
 PROFILE_TEXT = {
     "xpan-crop": ("XPan panorama", "Wide 2.71:1 photos, framed live on the screen and in the viewfinder."),
@@ -1528,81 +1531,118 @@ class App:
         self.panels[ROM][2].yview_moveto(0)
 
     def _features_tab(self):
-        """One tick-list: each feature set with its extras indented under it. Ticking a feature set, or one
-        of its extras, unticks the other set (the builder makes one or the other)."""
+        """One flat tick-list: each mod is its own row. XPan, the screenshot button and the recording sounds
+        combine freely (with XPan unticked the extras build without it); custom sounds is a separate build,
+        so ticking it unticks the others and the other way round."""
         tab = self._panel(FEATURES)
         ttk, tk, s = self.ttk, self.tk, self.state
         manifest = s.manifest
         box = self._list_box(tab, pady=(M, 0))
         self.profile_rows, self.option_widgets, self.input_widgets = {}, {}, {}
         self._last_choice = {}
-        owned = {pid: [oid for oid in OPTION_ORDER + tuple(manifest.options) if oid in manifest.options
-                       and pid in manifest.options[oid].profiles] for pid in manifest.profiles}
-        indent = 26
-        for view in sorted(s.profile_views(), key=lambda v: -len(owned[v.id])):
-            label, description = PROFILE_TEXT.get(view.id, (view.label, view.description))
-            row = self._list_row(box, padding=(M, 14))
+
+        def row_head(row, label, description, command):
             head = ttk.Frame(row, style="Row.TFrame")
             head.pack(fill="x")
             var = tk.BooleanVar(value=False)
-            self.words.widget(ttk.Checkbutton, head, text=label, variable=var, style="Row.Strong.TCheckbutton",
-                              command=lambda pid=view.id: self._tick_profile(pid)).pack(side="left")
-            tested = manifest.profiles[view.id].status == "private-lab-verified"
-            self.words.widget(ttk.Label, head, text=STATUS_SHORT.get(manifest.profiles[view.id].status, view.status_label),
-                              style="Row.Caption.TLabel" if tested else "Row.Warning.Caption.TLabel").pack(side="right")
+            check = self.words.widget(ttk.Checkbutton, head, text=label, variable=var, style="Row.Strong.TCheckbutton",
+                                      command=command)
+            check.pack(side="left")
+            status = self.words.widget(ttk.Label, head, text="", style="Row.Caption.TLabel")
+            status.pack(side="right")
             self.wrap(self.words.widget(ttk.Label, row, text=description, style="Row.Caption.TLabel", justify="left"),
-                      CARD_INSET + indent).pack(anchor="w", padx=(indent, 0))
-            for oid in dict.fromkeys(owned[view.id]):
-                option = manifest.options[oid]
-                o_label, _o_text = OPTION_TEXT.get(oid, (option.label, option.description))
-                o_row = ttk.Frame(row, style="Row.TFrame")
-                o_row.pack(fill="x", padx=(indent, 0), pady=(S, 0))
-                o_var = tk.BooleanVar(value=False)
-                o_check = self.words.widget(ttk.Checkbutton, o_row, text=o_label, variable=o_var, style="Row.TCheckbutton",
-                                            command=lambda oid=oid: self._tick_option(oid))
-                o_check.pack(side="left")
-                choices = [c for c in option.choices if c.value != option.default]
-                combo = None
-                if len(choices) > 1:
-                    combo = ttk.Combobox(o_row, state="readonly", width=8)
-                    combo.pack(side="left", padx=(S, 0))
-                    combo.bind("<<ComboboxSelected>>", lambda _e, oid=oid: self._choose_option(oid))
-                o_status = self.words.widget(ttk.Label, o_row, text="", style="Row.Caption.TLabel")
-                o_status.pack(side="right")
-                self.option_widgets[oid] = (o_check, o_var, combo, o_status, choices)
-            for input_id, policy in manifest.profiles[view.id].inputs:
-                if policy != "required":
-                    continue
-                spec = manifest.inputs[input_id]
-                i_row = ttk.Frame(row, style="Row.TFrame")
-                self.words.widget(ttk.Label, i_row, text=spec.label, style="Row.TLabel").pack(anchor="w")
-                field = ttk.Frame(i_row, style="Row.TFrame")
-                field.pack(fill="x", pady=(XS, 0))
-                i_var = tk.StringVar()
-                ttk.Entry(field, textvariable=i_var, state="readonly", style="Mono.TEntry", width=12,
-                          font=self.theme.fonts["mono"]).pack(side="left", fill="x", expand=True)
-                button = self.words.widget(ttk.Button, field, text="Choose…", command=lambda i=input_id: self._pick_wav(i))
-                button.pack(side="left", padx=(S, 0))
-                status = StatusLine(self, i_row, pady=(XS, 0), row=True, inset=CARD_INSET + indent)
-                self.input_widgets[input_id] = (i_var, button, status, i_row)
-            self.profile_rows[view.id] = (var, row)
+                      CARD_INSET + 26).pack(anchor="w", padx=(26, 0))
+            return head, var, check, status
+
+        def profile_row(profile_id):
+            view = manifest.profiles[profile_id]
+            label, description = PROFILE_TEXT.get(profile_id, (view.label, view.description))
+            row = self._list_row(box, padding=(M, 14))
+            _head, var, _check, status = row_head(row, label, description,
+                                                  lambda pid=profile_id: self._tick_profile(pid))
+            self.profile_rows[profile_id] = (var, row, status)
+            return row
+
+        profile_row(XPAN)
+        for option_id in dict.fromkeys(o for o in OPTION_ORDER + tuple(manifest.options) if o in manifest.options):
+            option = manifest.options[option_id]
+            label, description = OPTION_TEXT.get(option_id, (option.label, option.description))
+            row = self._list_row(box, padding=(M, 14))
+            head, var, check, status = row_head(row, label, description,
+                                                lambda oid=option_id: self._tick_option(oid))
+            choices = [c for c in option.choices if c.value != option.default]
+            combo = None
+            if len(choices) > 1:
+                combo = ttk.Combobox(head, state="readonly", width=8)
+                combo.pack(side="left", padx=(S, 0))
+                combo.bind("<<ComboboxSelected>>", lambda _e, oid=option_id: self._choose_option(oid))
+            self.option_widgets[option_id] = (check, var, combo, status, choices)
+        row = profile_row(CUSTOM_SOUNDS)
+        for input_id, policy in manifest.profiles[CUSTOM_SOUNDS].inputs:
+            if policy != "required":
+                continue
+            spec = manifest.inputs[input_id]
+            i_row = ttk.Frame(row, style="Row.TFrame")
+            self.words.widget(ttk.Label, i_row, text=spec.label, style="Row.TLabel").pack(anchor="w")
+            field = ttk.Frame(i_row, style="Row.TFrame")
+            field.pack(fill="x", pady=(XS, 0))
+            i_var = tk.StringVar()
+            ttk.Entry(field, textvariable=i_var, state="readonly", style="Mono.TEntry", width=12,
+                      font=self.theme.fonts["mono"]).pack(side="left", fill="x", expand=True)
+            button = self.words.widget(ttk.Button, field, text="Choose…", command=lambda i=input_id: self._pick_wav(i))
+            button.pack(side="left", padx=(S, 0))
+            status = StatusLine(self, i_row, pady=(XS, 0), row=True, inset=CARD_INSET + 26)
+            self.input_widgets[input_id] = (i_var, button, status, i_row)
+        self._text(tab, "Custom sounds can’t be combined with the other mods. Ticking it unticks them, and the "
+                   "other way round.", "Caption.TLabel", pady=(S, 0))
         self.wav_note = self._text(tab, "Sound files must be WAV, 48 kHz, mono, 16-bit PCM. They are used "
-                                   "exactly as they are.", "Caption.TLabel", pady=(S, 0))
+                                   "exactly as they are.", "Caption.TLabel", pady=(XS, 0))
 
     def _features_edited(self):
         self._new_output()
         self.wizard.features_changed()
         self.refresh()
 
-    def _tick_profile(self, profile_id):
-        var = self.profile_rows[profile_id][0]
-        if var.get():
-            self.wizard.saved.no_mods = False
-            if self.state.profile != profile_id:
-                self.state.set_profile(profile_id)
-        else:
-            self.wizard.saved.no_mods = True
+    def _extras_on(self):
+        """The extras (options) that are on in the current selection."""
+        s = self.state
+        return [oid for oid, option in s.manifest.options.items()
+                if s.profile in option.profiles and s.options[oid] != option.default]
+
+    def _ticked(self, key):
+        """Whether a row shows ticked: XPan, custom sounds, or an extra (option id)."""
+        s, none = self.state, self.wizard.saved.no_mods
+        if none:
+            return False
+        if key in (XPAN, CUSTOM_SOUNDS):
+            return s.profile == key
+        return key in self._extras_on()
+
+    def _apply_ticks(self, xpan, custom, extras):
+        """Turn the ticked rows into a build: custom sounds alone; XPan with any extras; the extras alone;
+        or nothing yet. ``extras`` maps each ticked extra to its choice."""
+        s, manifest = self.state, self.state.manifest
+        self.wizard.saved.no_mods = not (custom or xpan or extras)
+        if custom:
+            s.set_profile(CUSTOM_SOUNDS)
+        elif xpan or extras:
+            s.set_profile(XPAN if xpan else EXTRAS)
+            for option_id, option in manifest.options.items():
+                self._set_option(option_id, extras.get(option_id, option.default), edited=False)
         self._features_edited()
+
+    def _current_ticks(self):
+        extras = {oid: self.state.options[oid] for oid in self.option_widgets if self._ticked(oid)}
+        return self._ticked(XPAN), self._ticked(CUSTOM_SOUNDS), extras
+
+    def _tick_profile(self, profile_id):
+        on = self.profile_rows[profile_id][0].get()
+        xpan, custom, extras = self._current_ticks()
+        if profile_id == CUSTOM_SOUNDS:
+            # A separate build: ticking it unticks every other mod.
+            self._apply_ticks(False, on, {}) if on else self._apply_ticks(xpan, False, extras)
+        else:
+            self._apply_ticks(on, False, extras)
 
     def _preferred_choice(self, option_id):
         """The choice a ticked extra starts with: the one used last, else a tested one, else the first."""
@@ -1613,53 +1653,61 @@ class App:
         return next((c.value for c in choices if c.status == "private-lab-verified"), choices[0].value)
 
     def _tick_option(self, option_id):
-        _check, var, _combo, _status, _choices = self.option_widgets[option_id]
-        option = self.state.manifest.options[option_id]
-        if var.get():
-            if self.state.profile not in option.profiles:
-                self.state.set_profile(option.profiles[0])
-            self.wizard.saved.no_mods = False
-            value = self._preferred_choice(option_id)
+        on = self.option_widgets[option_id][1].get()
+        xpan, _custom, extras = self._current_ticks()
+        if on:
+            extras[option_id] = self._preferred_choice(option_id)
         else:
-            value = option.default
-        self._set_option(option_id, value)
+            extras.pop(option_id, None)
+        self._apply_ticks(xpan, False, extras)
 
     def _choose_option(self, option_id):
         _check, _var, combo, _status, choices = self.option_widgets[option_id]
         value = choices[combo.current()].value
         self._last_choice[option_id] = value
-        self._set_option(option_id, value)
+        if self._ticked(option_id):
+            self._set_option(option_id, value)
+        else:
+            self.refresh()
 
-    def _set_option(self, option_id, value):
+    def _set_option(self, option_id, value, edited=True):
         try:
             self.state.set_option(option_id, value)
         except ValueError as exc:
             self.messagebox.showerror(self.words.render("Option not available"), self.words.render(error_text(exc)))
         if value != self.state.manifest.options[option_id].default:
             self._last_choice[option_id] = value
-        self._features_edited()
+        if edited:
+            self._features_edited()
+
+    def _status_text(self, status_id):
+        tested = status_id == "private-lab-verified"
+        return STATUS_SHORT.get(status_id, ""), "Row.Caption.TLabel" if tested else "Row.Warning.Caption.TLabel"
 
     def _refresh_features(self):
-        s, none, manifest = self.state, self.wizard.saved.no_mods, self.state.manifest
-        for profile_id, (var, _row) in self.profile_rows.items():
-            var.set(profile_id == s.profile and not none)
+        s, manifest = self.state, self.state.manifest
+        xpan = self._ticked(XPAN)
+        for profile_id, (var, _row, status) in self.profile_rows.items():
+            var.set(self._ticked(profile_id))
+            text, style = self._status_text(manifest.profiles[profile_id].status)
+            self.words.configure(status, text=text, style=style)
         for option_id, (check, var, combo, status, choices) in self.option_widgets.items():
-            option = manifest.options[option_id]
-            on = not none and s.profile in option.profiles and s.options[option_id] != option.default
+            on = self._ticked(option_id)
             var.set(on)
             shown = s.options[option_id] if on else self._preferred_choice(option_id)
             choice = next(c for c in choices if c.value == shown)
             if combo is not None:
                 combo.configure(values=[self.words.render(CHOICE_TEXT.get(c.value, c.label)) for c in choices],
-                                state="readonly" if on else "disabled")
+                                state="readonly")
                 combo.current(choices.index(choice))
-            tested = choice.status == "private-lab-verified"
-            self.words.configure(status, text=STATUS_SHORT.get(choice.status, ""),
-                                 style="Row.Caption.TLabel" if tested else "Row.Warning.Caption.TLabel")
+            # Without XPan the extras are a newer build that no camera has run yet.
+            status_id = choice.status if xpan or not on else manifest.profiles[EXTRAS].status
+            text, style = self._status_text(status_id)
+            self.words.configure(status, text=text, style=style)
         any_wav = False
         for view in s.input_views():
             var, button, status, row = self.input_widgets[view.id]
-            shown = view.enabled and not none
+            shown = view.enabled and not self.wizard.saved.no_mods
             if shown and not row.winfo_manager():
                 row.pack(fill="x", padx=(26, 0), pady=(M, 0))
             elif not shown and row.winfo_manager():
@@ -1669,7 +1717,7 @@ class App:
             if shown:
                 status.show_check(view.check)
         if any_wav:
-            self.wav_note.pack(anchor="w", fill="x", pady=(S, 0))
+            self.wav_note.pack(anchor="w", fill="x", pady=(XS, 0))
         else:
             self.wav_note.pack_forget()
 
@@ -1742,7 +1790,8 @@ class App:
         if self.wizard.saved.no_mods:
             rows.append(("Nothing chosen yet", ""))
         else:
-            rows.append((PROFILE_TEXT.get(s.profile, (manifest.profiles[s.profile].label,))[0], "On"))
+            if s.profile != EXTRAS:
+                rows.append((PROFILE_TEXT.get(s.profile, (manifest.profiles[s.profile].label,))[0], "On"))
             for option_id in self.option_widgets:
                 option = manifest.options[option_id]
                 if s.profile in option.profiles and s.options[option_id] != option.default:

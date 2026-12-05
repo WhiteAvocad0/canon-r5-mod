@@ -66,6 +66,7 @@ TEST_CHECKLIST = (
 )
 REPORT_URLS = {
     "xpan-crop": "https://github.com/WhiteAvocad0/canon-r5-mod/issues/new?template=xpan-test-report.yml",
+    "extras": "https://github.com/WhiteAvocad0/canon-r5-mod/issues/new?template=xpan-test-report.yml",
     "shutter-feedback": "https://github.com/WhiteAvocad0/canon-r5-mod/issues/new?template=r5-test-report.yml",
 }
 
@@ -298,7 +299,8 @@ class Wizard:
     # -- statuses ------------------------------------------------------------------------
 
     def _build_matches(self, summary) -> bool:
-        options = {k: v for k, v in self.a.options.items()} if self.a.profile == "xpan-crop" else {}
+        options = dict(self.a.options) if any(self.a.profile in o.profiles for o in self.a.manifest.options.values()) \
+            else {}
         return summary.profile == self.a.profile and summary.options == options and summary.sha256_matches_build_json
 
     def status(self, step_id: str) -> StepStatus:
@@ -555,12 +557,13 @@ GUIDE = {
         "camera flash or NVRAM: you run the card in the camera.",
         (_SMALL_CARD, _MAC, _CAMERA_READY)),
     FEATURES: Guide(
-        "Tick what you want the mod to do. XPan and custom sounds can’t be used together: ticking one "
-        "unticks the other.",
+        "Tick only what you want. Each mod works on its own, except custom sounds, which is a separate "
+        "build.",
         ("Tick the mods you want.",
          "For custom sounds, choose your startup and shutter sound files.",
          "Press Continue."),
-        "XPan adds a 2.71:1 panoramic crop. Its extras need XPan. Custom sounds play your own startup and shutter "
+        "XPan adds a 2.71:1 panoramic crop. The screenshot button and the recording sounds work with or "
+        "without XPan; without it they are a separate build that has not been tested on a camera yet. Custom sounds play your own startup and shutter "
         "sounds; their files must be WAV, 48 kHz, mono, 16-bit PCM (see docs/usage.md for an ffmpeg command). "
         "They are embedded unchanged. Step 7 walks you through testing what you chose.",
         (Need("Files", "Custom sounds only: two WAV files, 48 kHz, mono, 16-bit PCM."),)),
