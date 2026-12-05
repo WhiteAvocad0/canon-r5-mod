@@ -194,7 +194,7 @@ class PackagingTests(unittest.TestCase):
     def test_read_me_covers_the_unsigned_app_and_its_limits(self):
         build_app = load_build_app()
         windows = build_app.README["windows"] + build_app.README_COMMON
-        for needle in ("More info", "Run anyway", "GNU Arm toolchain", "macOS only", "step 8", "untested prototype",
+        for needle in ("More info", "Run anyway", "GNU Arm toolchain", "macOS only", "step 6", "untested prototype",
                        "Licenses"):
             self.assertIn(needle, windows)
         mac = build_app.README["macos"] + build_app.README_COMMON
@@ -272,7 +272,11 @@ class WindowsTests(unittest.TestCase):
         from gui import wizard
         with tempfile.TemporaryDirectory() as tmp:
             w = wizard.Wizard(state.AssistantState(), state_file=Path(tmp) / "w.json", prep_supported=False)
-            note = w.status(wizard.BOOTCARD).message
+            # The card step opens once the mod is built.
+            with mock.patch.object(w, "status", wraps=w.status) as status:
+                status.side_effect = lambda step: (wizard.StepStatus(wizard.DONE, "built") if step == wizard.BUILD
+                                                   else wizard.Wizard.status(w, step))
+                note = w.status(wizard.CARD).message
         self.assertIn("macOS only", note)
         self.assertIn("on a Mac", note)
 

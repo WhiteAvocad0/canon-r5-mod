@@ -2,7 +2,7 @@
 
 **Source-preview resident firmware modifications for the original Canon EOS R5 on firmware `2.2.1` only.**
 
-This repository provides two separate offline-buildable profiles for `BOOTDISK`-enabled EOS R5 `2.2.1` cameras:
+This repository provides two separate offline-buildable profiles for `BOOTDISK`-enabled EOS R5 `2.2.1` cameras (plus `extras`, the opt-in extras of the second one without its crop, which is hardware-untested):
 
 1. **`shutter-feedback` (default)** — Plays a user-supplied **Startup** WAV clip after Canon initialization and a separate user-supplied **Shutter** WAV clip through the built-in speaker when the release counter advances on single-shot capture.
 2. **`xpan-crop` (experimental, silent by default)** — Replaces the `16:9` aspect option with a **`2.71:1` (`512:189` ~ `2.709:1`) XPan** crop mode (`8192x3024` Large JPEG, `8192x5464` CR3 RAW with crop `(0, 1220, 8192, 3024)`), live LCD/EVF framing bars, Quick Control (`Q`) `"XPan"` label, playback masking and immediate XPan bars in the automatic post-shot review. Added startup/shutter audio is disabled (`0` WAVs, `0` mod audio/PCM code linked); Canon's own Beep setting is unchanged. The opt-in `--record-indicator ding` adds a generated cue on the Movie REC press.
@@ -111,7 +111,20 @@ Add `--record-indicator ding` to the same command for the opt-in movie record st
 > [!NOTE]
 > `--profile xpan-crop` is **silent by default (no audio)** and rejects `--startup-wav` / `--shutter-wav`. It derives `target-page.bin`, `frame_row_constants.h`, `menu-vector.bin`, and `feature-targets.h` into `--output` **only after** strict verification of R5 `2.2.1` immutable code, table, and vector resource fingerprints (`tools/contracts.py`), while admitting per-camera settings variance outside immutable code and recording your actual ROM SHA-256 as provenance.
 
-Both commands never contact a camera or write removable media and produce `autoexec.bin`, `build.json`, `source-manifest.json`, `symbols.json`, and `handoff.map` inside `--output`. Next, follow **[docs/usage.md](docs/usage.md)** for card backup, existing `BootDisk` prerequisite checks, native `EOS_DEVELOP`/`BOOTDISK` card metadata, and recovery limits (no bootflag activator is provided; the only card writer is R5 Mod Assistant's opt-in boot-marker step).
+### Build Option C: Extras Without XPan (`extras`, Hardware-Untested)
+
+```sh
+python3 tools/build.py \
+  --profile extras \
+  --rom /path/to/eos-r5-221-rom.bin \
+  --toolchain /path/to/arm-none-eabi-15.2.1/bin \
+  --screenshot rate --record-indicator ding --record-stop-indicator dong \
+  --output build/my-r5-extras
+```
+
+`--profile extras` builds the one-press screenshot and the movie record cues **without the XPan crop**: pick any of the three options, at least one (no WAV files). Canon's `16:9` option stays stock. **No camera has run an `extras` image yet.** See [docs/usage.md](docs/usage.md#extras-without-xpan---profile-extras).
+
+All of these commands never contact a camera or write removable media and produce `autoexec.bin`, `build.json`, `source-manifest.json`, `symbols.json`, and `handoff.map` inside `--output`. Next, follow **[docs/usage.md](docs/usage.md)** for card backup, existing `BootDisk` prerequisite checks, native `EOS_DEVELOP`/`BOOTDISK` card metadata, and recovery limits (no bootflag activator is provided; the only card writer is R5 Mod Assistant's opt-in boot-marker step).
 
 ---
 
